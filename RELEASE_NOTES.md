@@ -1,13 +1,36 @@
 # ExcelMind AI 发布说明 (RELEASE_NOTES.md)
 
-> **发布版本**：v1.3.6 (Official Production Release)
-> **构建日期**：2026-11-11
+> **发布版本**：v1.3.7 (Official Production Release)
+> **构建日期**：2026-12-01
 > **当前状态入口**：参见 [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)  
 > **宿主定位**：Windows 桌面版 Microsoft Excel 中文 AI 与 VBA 自动化原生工作台
 
 ---
 
-## 0. 版本更新说明 (v1.3.6)
+## 0. 版本更新说明 (v1.3.7)
+
+ExcelMind AI `v1.3.7` 是一次全仓代码审计驱动的稳定性、主链路可靠性与安全加固补丁版本（来源提交 `6dade27`）：
+
+1. **跨端桥接协议与主链路修复 (Critical Fix)**：
+   - 拆分 WebView2 传输层 `rpcId` 与业务 `requestId`，根治真实 Excel 宿主下 `execute_vba` 响应被覆盖丢弃并卡死 120s 超时的缺陷；
+   - 统一使用 `ExtractNestedJsonObject` 解析嵌套 JSON，彻底修复快捷图表、外部数据预览/导入、数据源保存、工作流保存与内联执行、诊断自定义日志等 8 个桥接接口反序列化失败；
+   - 修复 `get_target_sheets` 数组契约错位；发往大模型的 `payload.messages` 严格剥离内部 `evidence` 字段；
+   - 修复低信任选区上下文确认卡不渲染死锁、默认折叠态点击“撤销改动”无响应、`DataToolModal` 确认弹窗样式缺失、`ConfirmDialog` 键盘拦截、`WorkflowModal` 切换步骤表单空白及 `.exmpack` 宏包选择器过滤器被忽略等问题。
+2. **安全边界全面封堵 (Security)**：
+   - 升级 C#/TS 双端 `VbaRiskScanner` 为字符级注释与续行符预处理，封堵变量 `Open ... For Output/Append/Binary/Random`、`ExecuteExcel4Macro`、`CallByName`、续行符、`targetWb.SaveAs/Close`、变量 `.Delete` 及 `With Sheets.Add` 判 L0 绕过；
+   - 封堵 `WorkflowManager` 与 `ScriptManager` 路径穿越、`HandleOpenOutputFolder` 任意目录与 UNC 访问、`ExternalDataService` DNS SSRF/云元数据/IPv6/UserInfo 绕过及 `MacroPackageManager` 流式 Zip Bomb 上限与导入安全扫描；
+   - 阻断 `needsConfirm` 未确认宏入库，修复快照回滚后因先关工作簿导致锁定永不解除的缺陷。
+3. **COM/Win32 稳定性、数据防损与脚本/CI 加固 (Reliability)**：
+   - 重构 `VbaRunner` 在 Excel 主 STA 线程执行 `app.Run` 消除 MTA 跨套间死锁，消除跨线程模态文件对话框 `owner` 死锁；
+   - 修复 `SimpleJson` 区域小数点与 `null` 解析、`DataToolsService` 去重指纹运行时异常、单格/超长表名崩溃及多文件汇总误关用户已打开工作簿、`BatchRunnerService` 前台状态污染与文件锁、`ExternalDataService` 语义读回、`WorkflowManager` `reconcile -> chart` 区域与 `ScriptManager` 编辑导入宏双 ID 冲突；
+   - 修复 `install_addin.ps1`（独立安装保留 `core/`、`-LiteralPath`、32/64 位识别）、`uninstall_addin.ps1`（保留 `REG_EXPAND_SZ` 安全重排）、`.bat` 模板 CRLF 规范、`clean_artifacts.ps1` 与 `.github/workflows/release.yml` 产后校验和验证及 `.zip.sha256` 产出。
+4. **验证状态说明**：
+   - 离线自动化门禁全部通过：单元测试 **268/268 PASS**（含 11 项新增 P0–P2 回归用例）、正则反例守卫 **PASS**、安全基线 **40/40 PASS**、`svelte-check` **0 errors / 0 warnings**、`build_addin.ps1` 与前端构建 **PASS**；
+   - `v1.3.7` 真实 64 位桌面 Excel 宿主解压冒烟待发布资产下载后在真机环境复核。
+
+---
+
+## 0.1 上一版本更新说明 (v1.3.6)
 
 ExcelMind AI `v1.3.6` 是一次稳定性与交付可靠性补丁版本：
 

@@ -1,7 +1,7 @@
 ﻿# ExcelMind AI 当前系统状态与基线入口 (CURRENT_STATE.md)
 
 > **文档定位**：后续开发者与 AI 识别项目真实状态的唯一当前入口  
-> **更新时间**：2026-11-11
+> **更新时间**：2026-12-01
 > **维护原则**：事实驱动、基线清晰、边界分明；旧报告只证明当时测试，不作为当前假设。
 
 ---
@@ -11,11 +11,11 @@
 | 属性 | 状态 / 事实 | 核对来源与说明 |
 | :--- | :--- | :--- |
 | **所属仓库** | `liyongnan1688/ExcelMind-AI` | GitHub 远端权威仓库 |
-| **当前发布版本** | `v1.3.6` (Official Production Release) | 正式稳定发行版本，由 `v1.3.6` Tag 对应的 GitHub Actions 构建 |
-| **前序发布版本** | `v1.3.5` (Release v1.3.5) | 前一稳定版本（Tag `v1.3.5`） |
-| **Git Tag** | `v1.3.6` | 正式发行 Tag |
-| **本地构建资产 (Local Release ZIP)** | **SHA-256**：以 `release/ExcelMindAI-v1.3.6.zip` 的实际文件哈希和包内 `checksums_sha256.txt` 为准 | **物理位置**：`release/ExcelMindAI-v1.3.6.zip`<br>包含诊断包导出 owner 修复、安全边界加固与 PowerShell 7 / GitHub Actions 打包流程修复 |
-| **测试门禁基线** | **257/257 PASS (100%) + 40/40 安全基线 PASS** | 覆盖互斥弹窗管理、安全边界与 520px 工作台适配 |
+| **当前发布版本** | `v1.3.7` (Official Production Release) | 正式补丁发行版本，由 `v1.3.7` Tag 对应的 GitHub Actions 构建 |
+| **前序发布版本** | `v1.3.6` (Release v1.3.6) | 前一稳定版本（Tag `v1.3.6`，历史资产不可变） |
+| **Git Tag** | `v1.3.7` | 正式发行 Tag |
+| **本地构建资产 (Local Release ZIP)** | **SHA-256**：以 `release/ExcelMindAI-v1.3.7.zip` 的实际文件哈希和包内 `checksums_sha256.txt` 为准 | **物理位置**：`release/ExcelMindAI-v1.3.7.zip`<br>包含全仓代码审计 P0–P2 缺陷修复、桥接协议修复、安全防线加固与安装/CI 流水线加固 |
+| **测试门禁基线** | **268/268 PASS (100%) + 40/40 安全基线 PASS** | 离线全量门禁与新增 11 项 P0–P2 回归用例全部通过；`v1.3.7` 真机桌面冒烟待下载发行包复核 |
 
 ### 独立隔离解压冒烟与五大真机验收确证
 
@@ -35,9 +35,9 @@
 
 ## 二、 当前 main 与发布提交的关系
 
-- **`v1.3.6` 发布基线提交**：以 GitHub Tag `v1.3.6` 指向的提交为准；GitHub Actions 从同一提交构建并发布资产。
-- **`v1.3.6` 修复来源提交**：`11ac0fd`（诊断导出与安全基线）、`8bcdbcc`（PowerShell 7 csc 参数）、`549a2d9`（CI 版本契约）、`b3f552c`（发布打包门禁），以及版本与文档收口提交。
-- **前一发布基线**：`v1.3.5` 保持由提交 `492b378` 构建，历史 Tag 与 Release 资产不重写。
+- **`v1.3.7` 发布基线提交**：以 GitHub Tag `v1.3.7` 指向的提交为准；GitHub Actions 从同一提交构建并发布资产（含 `.zip` 与 `.zip.sha256`）。
+- **`v1.3.7` 修复来源提交**：`6dade27`（全仓代码审计 P0–P2 缺陷修复与安全加固）及本版本收口提交。
+- **前一发布基线**：`v1.3.6` 与 `v1.3.5` 历史 Tag 与 Release 资产保持不可变，绝不覆盖重写。
 - **发布与整理关系铁律**：每个 Tag 对应不可变发布资产；禁止用后续提交冒充旧发行包构建源码，也禁止覆盖已发布 Release。
 
 ---
@@ -107,7 +107,7 @@ ExcelMind-AI/
 
 ### 1. 唯一主规划
 - **路径**：[docs/product-roadmap.md](file:///c:/Users/35651/Desktop/Google/lee-excle/docs/product-roadmap.md)
-- **范围**：R0～R6 均已完成并持续维护至 `v1.3.6`；R7（DuckDB/Python）处于远期评估状态，非当前必做项。不另建第二套路线图。
+- **范围**：R0～R6 均已完成并持续维护至 `v1.3.7`；R7（DuckDB/Python）处于远期评估状态，非当前必做项。不另建第二套路线图。
 
 ### 2. 有效测试命令与按影响范围测试策略
 
@@ -127,7 +127,7 @@ ExcelMind-AI/
 3. **涉及发行包与打包流程变更**：
    - 执行独立解压隔离冒烟验证（需真实 Excel 宿主，环境完全隔离）：
      ```powershell
-     pwsh -File tests/diagnostics/run_isolated_release_smoke.ps1 -ZipPath ".artifacts/tmp/ci_download_verify/ExcelMindAI-v1.3.6_from_github.zip"
+     pwsh -File tests/diagnostics/run_isolated_release_smoke.ps1 -ZipPath ".artifacts/tmp/ci_download_verify/ExcelMindAI-v1.3.7_from_github.zip"
      ```
 4. **全套桌面端自动化验收套件 (STA 完整验收，仅在重大版本发版前明确授权运行)**：
    - 源码：`tests/tools/DesktopAcceptanceRunner.cs`
