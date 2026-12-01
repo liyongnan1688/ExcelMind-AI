@@ -89,3 +89,37 @@ scratch/scratch/
 release/
 *.zip
 
+# ------------------------------------------------------------------------------
+# 7. 本地开发过程文档、历史归档与非 CI 桌面探测工具（本地保留，不上传至公开仓库）
+# ------------------------------------------------------------------------------
+/findings.md
+/task_plan.md
+/progress.md
+/nuget.exe
+/run_excel.ps1
+/test_core.ps1
+/test_real_llm_e2e.ps1
+/test_system_suite.ps1
+/scratch/
+
+# 历史归档仅保留 test_suite_unit.cjs 依赖的 3 个字节级保真样本
+/docs/history/**
+!/docs/history/
+!/docs/history/evidence_202609/
+!/docs/history/evidence_202609/VERIFIED_STAGE2_ORIGINAL.vba
+!/docs/history/evidence_202609/VERIFIED_STAGE3_EXECUTED.vba
+!/docs/history/evidence_202609/VERIFIED_WRAPPER.vba
+
+# tests/ 仅保留 CI 门禁与发布冒烟必需脚本，其余本地桌面探测工具仅本地保留
+/tests/diagnostics/*
+!/tests/diagnostics/verify_security_baseline.ps1
+!/tests/diagnostics/run_isolated_release_smoke.ps1
+/tests/tools/*
+!/tests/tools/VerifySecurityBaseline.cs
+!/tests/tools/VerifyIsolatedReleaseSmoke.cs
+!/tests/tools/RegressionTest.cs
+!/tests/tools/TestThreeConditions.cs
+!/tests/tools/RunTaskPaneFrontEndRegression.cs
+!/tests/tools/VerifyCompleteDelivery.cs
+
+
