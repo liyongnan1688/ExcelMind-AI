@@ -59,6 +59,17 @@ export const PRESET_PROVIDERS: PresetProvider[] = [
 const CONFIG_STORAGE_KEY = 'excelmind_ai_llm_config';
 const LEGACY_STORAGE_KEY = 'lee_excel_llm_config';
 
+const DEFAULT_LLM_CONFIG: LlmConfig = {
+  provider: 'deepseek',
+  baseUrl: 'https://api.deepseek.com/v1',
+  apiKey: '',
+  model: 'deepseek-chat',
+  maxTokens: undefined,
+  thinkingMode: 'auto',
+  thinkingBudget: undefined,
+  systemPromptAddition: '',
+};
+
 export function loadLlmConfig(): LlmConfig {
   try {
     let raw = localStorage.getItem(CONFIG_STORAGE_KEY);
@@ -66,21 +77,26 @@ export function loadLlmConfig(): LlmConfig {
       raw = localStorage.getItem(LEGACY_STORAGE_KEY);
     }
     if (raw) {
-      return JSON.parse(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return {
+          ...DEFAULT_LLM_CONFIG,
+          ...parsed,
+          provider: typeof parsed.provider === 'string' && parsed.provider ? parsed.provider : DEFAULT_LLM_CONFIG.provider,
+          baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl : DEFAULT_LLM_CONFIG.baseUrl,
+          apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : DEFAULT_LLM_CONFIG.apiKey,
+          model: typeof parsed.model === 'string' && parsed.model ? parsed.model : DEFAULT_LLM_CONFIG.model,
+          thinkingMode: parsed.thinkingMode === 'on' || parsed.thinkingMode === 'off' || parsed.thinkingMode === 'auto'
+            ? parsed.thinkingMode
+            : DEFAULT_LLM_CONFIG.thinkingMode,
+          systemPromptAddition: typeof parsed.systemPromptAddition === 'string' ? parsed.systemPromptAddition : '',
+        };
+      }
     }
   } catch (e) {
     console.error('Failed to load llm config:', e);
   }
-  return {
-    provider: 'deepseek',
-    baseUrl: 'https://api.deepseek.com/v1',
-    apiKey: '',
-    model: 'deepseek-chat',
-    maxTokens: undefined,
-    thinkingMode: 'auto',
-    thinkingBudget: undefined,
-    systemPromptAddition: '',
-  };
+  return { ...DEFAULT_LLM_CONFIG };
 }
 
 export function saveLlmConfig(config: LlmConfig): void {

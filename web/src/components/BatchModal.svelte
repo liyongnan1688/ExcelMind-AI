@@ -99,11 +99,14 @@
 
   $: if (isOpen) {
     onModalOpen();
+  } else {
+    stopPolling();
   }
 
   async function onModalOpen() {
     restoreMessage = '';
     restoreError = '';
+    await loadSavedScripts();
     const savedJobId = localStorage.getItem(STORAGE_KEY_ACTIVE_JOB);
     if (savedJobId) {
       await attemptRestoreJob(savedJobId);
@@ -440,6 +443,8 @@
       const res = await bridge.cancelBatchJob(activeJobId);
       if (res.ok) {
         cancelMessage = res.message || '已登记取消请求。当前正在处理的文件结束后将停止后续。';
+      } else {
+        cancelMessage = res.error || '取消任务失败';
       }
     } catch (e: any) {
       cancelMessage = '发送取消请求失败: ' + (e.message || String(e));
@@ -452,9 +457,8 @@
     openFolderMessage = '';
     openFolderError = '';
     try {
-      const dir = jobSummary?.fileResults?.find((r) => r.finalOutputPath)?.finalOutputPath || outputDir;
       const res = await bridge.openOutputFolder({
-        outputDir: outputDir || dir,
+        outputDir: outputDir || '',
         jobId: activeJobId
       });
       if (res.ok) {

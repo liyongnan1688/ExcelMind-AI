@@ -41,34 +41,13 @@ namespace LeeExcel
                 return res;
             }
 
-            // 1. 预处理：剔除单行注释和行尾注释，防止注释内容干扰规则匹配
-            string[] lines = vbaCode.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            List<string> cleanLines = new List<string>();
-            foreach (var rawLine in lines)
+            // 1. 预处理：字符级状态机剥离注释并折叠合法 VBA 续行符 ( _\r?\n)，防止注释或续行符绕过
+            List<string> cleanLines = PreprocessVbaLines(vbaCode);
+            if (cleanLines.Count == 0)
             {
-                string line = rawLine.Trim();
-                if (line.StartsWith("'") || line.StartsWith("Rem ", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-                int quoteIdx = line.IndexOf('\'');
-                if (quoteIdx >= 0)
-                {
-                    string prefix = line.Substring(0, quoteIdx);
-                    int doubleQuotes = 0;
-                    for (int i = 0; i < prefix.Length; i++)
-                    {
-                        if (prefix[i] == '"') doubleQuotes++;
-                    }
-                    if (doubleQuotes % 2 == 0)
-                    {
-                        line = prefix.Trim();
-                    }
-                }
-                if (!string.IsNullOrEmpty(line))
-                {
-                    cleanLines.Add(line);
-                }
+                res.RiskLevel = VbaRiskLevel.L0;
+                res.Reasons.Add("代码为空");
+                return res;
             }
 
             string cleanCode = string.Join("\n", cleanLines.ToArray());
@@ -77,31 +56,36 @@ namespace LeeExcel
             string keywordCode = StripStringLiterals(cleanCode);
 
             // 2. L2 规则判定 (命中任一即算 L2)
-            // 2.1 删除工作表
-            if (Regex.IsMatch(cleanCode, @"(?:Worksheets|Sheets)\s*\([^)]*\)\s*\.Delete", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"(?:ActiveSheet|ThisWorkbook\.ActiveSheet)\.Delete", RegexOptions.IgnoreCase))
+            // 2.1 删除工作表（覆盖显式 Worksheets/Sheets/ActiveSheet.Delete 以及非 Range/Row/Col 对象的 .Delete）
+            bool isExplicitSheetDelete =
+                Regex.IsMatch(cleanCode, @"(?:Worksheets|Sheets)\s*\([^)]*\)\s*\.\s*Delete\b", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(cleanCode, @"(?:ActiveSheet|ThisWorkbook\.ActiveSheet)\s*\.\s*Delete\b", RegexOptions.IgnoreCase);
+            bool isLikelyVariableSheetDelete = !isExplicitSheetDelete && HasNonCellObjectDelete(keywordCode);
+
+            if (isExplicitSheetDelete || isLikelyVariableSheetDelete)
             {
-                Match m = Regex.Match(cleanCode, @"(?:Worksheets|Sheets)\s*\(\s*[""']([^""']+)[""']\s*\)\s*\.Delete", RegexOptions.IgnoreCase);
+                Match m = Regex.Match(cleanCode, @"(?:Worksheets|Sheets)\s*\(\s*[""']([^""']+)[""']\s*\)\s*\.\s*Delete\b", RegexOptions.IgnoreCase);
                 string sheetName = m.Success ? m.Groups[1].Value : "工作表";
                 res.Reasons.Add("包含删除工作表指令 (将删除工作表《" + sheetName + "》)");
                 res.TargetDetail = "将删除工作表《" + sheetName + "》";
                 res.RiskCode = "delete_sheet";
             }
 
-            // 2.2 外部工作簿操作 (Open / SaveAs / Close)
-            if (Regex.IsMatch(cleanCode, @"\b(?:Workbooks\s*\.\s*(?:Open|SaveAs|Close)|(?:ThisWorkbook|ActiveWorkbook|Application\.ActiveWorkbook)\s*\.\s*(?:Close|SaveAs))\b", RegexOptions.IgnoreCase))
+            // 2.2 外部/目标工作簿打开、另存、导出、发送或关闭操作（覆盖 Workbooks(...) 及对象变量 targetWb.SaveAs/Close）
+            if (Regex.IsMatch(keywordCode, @"\bWorkbooks\s*(?:\([^)]*\))?\s*\.\s*(?:Open|OpenText|OpenXML|Add|SaveAs|SaveCopyAs|Close)\b", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.\s*(?:SaveAs|SaveCopyAs|Close|ExportAsFixedFormat|SendMail)\b", RegexOptions.IgnoreCase))
             {
-                res.Reasons.Add("包含工作簿打开/另存/关闭操作");
+                res.Reasons.Add("包含工作簿打开/另存/导出/关闭操作");
                 if (string.IsNullOrEmpty(res.TargetDetail)) res.TargetDetail = "涉及外部工作簿操作";
                 if (string.IsNullOrEmpty(res.RiskCode)) res.RiskCode = "external_workbook";
             }
 
-            // 2.3 高危外部 COM 组件 (FileSystemObject / 网络请求等)
-            if (Regex.IsMatch(keywordCode, @"\b(?:VBA\.)?(?:CreateObject|GetObject|Shell|SendKeys)\b", RegexOptions.IgnoreCase) ||
+            // 2.3 高危外部 COM 组件、Win32 API、动态反射执行与注册表修改
+            if (Regex.IsMatch(keywordCode, @"\b(?:VBA\.)?(?:CreateObject|GetObject|Shell|SendKeys|CallByName|SaveSetting|DeleteSetting)\b", RegexOptions.IgnoreCase) ||
                 Regex.IsMatch(keywordCode, @"\bNew\s+(?:FileSystemObject|ADODB\.|Scripting\.|MSXML2\.|WinHttp\.|WScript\.)", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(keywordCode, @"(?im)^\s*(?:Public\s+|Private\s+)?Declare\s+(?:PtrSafe\s+)?(?:Sub|Function)\b", RegexOptions.IgnoreCase))
+                Regex.IsMatch(keywordCode, @"(?im)^\s*(?:Public\s+|Private\s+|Friend\s+)?Declare\s+(?:PtrSafe\s+)?(?:Sub|Function)\b", RegexOptions.IgnoreCase))
             {
-                res.Reasons.Add("包含外部 COM、Shell、SendKeys、GetObject 或 Win32 API 调用");
+                res.Reasons.Add("包含外部 COM、Shell、SendKeys、GetObject、CallByName、注册表或 Win32 API 调用");
                 if (string.IsNullOrEmpty(res.TargetDetail)) res.TargetDetail = "涉及外部系统与文件调用";
                 if (string.IsNullOrEmpty(res.RiskCode)) res.RiskCode = "system_com";
             }
@@ -114,26 +98,27 @@ namespace LeeExcel
                 if (string.IsNullOrEmpty(res.RiskCode)) res.RiskCode = "modify_vbproject";
             }
 
-            // 2.5 应用级动作与外部跳转
-            if (Regex.IsMatch(keywordCode, @"\bApplication\s*\.\s*(?:Run|Quit)\b", RegexOptions.IgnoreCase) ||
+            // 2.5 应用级动作、Excel 4.0 宏执行、定时任务与外部跳转
+            if (Regex.IsMatch(keywordCode, @"\bApplication\s*\.\s*(?:Run|Quit|OnTime|ExecuteExcel4Macro)\b", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\bExecuteExcel4Macro\b", RegexOptions.IgnoreCase) ||
                 Regex.IsMatch(keywordCode, @"(?:\.\s*)?FollowHyperlink\b", RegexOptions.IgnoreCase) ||
                 Regex.IsMatch(keywordCode, @"\b(?:ADODB|MSXML2|WinHttp|WScript)\.[A-Za-z_][A-Za-z0-9_]*", RegexOptions.IgnoreCase))
             {
-                res.Reasons.Add("包含应用级执行、退出、外部跳转或脚本对象调用");
+                res.Reasons.Add("包含应用级执行、Excel4Macro、定时调度、退出、外部跳转或脚本对象调用");
                 if (string.IsNullOrEmpty(res.TargetDetail)) res.TargetDetail = "涉及应用级或外部系统副作用";
                 if (string.IsNullOrEmpty(res.RiskCode)) res.RiskCode = "external_side_effect";
             }
 
-            // 2.6 原生文件操作语句 (Kill / FileCopy / Name ... As ...)
-            if (Regex.IsMatch(keywordCode, @"\b(?:Kill|FileCopy|RmDir)\b", RegexOptions.IgnoreCase) ||
+            // 2.6 原生文件操作语句 (Kill / FileCopy / RmDir / MkDir / ChDir / SetAttr / Name ... As ... / Open ... For ...)
+            if (Regex.IsMatch(keywordCode, @"\b(?:Kill|FileCopy|RmDir|MkDir|ChDir|ChDrive|SetAttr)\b", RegexOptions.IgnoreCase) ||
                 Regex.IsMatch(keywordCode, @"\bName\b\s+.+\s+\bAs\b", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\bOpen\b\s+[""'][^""']+[""']\s+For\s+(?:Output|Append|Binary)", RegexOptions.IgnoreCase))
+                Regex.IsMatch(keywordCode, @"\bOpen\b.+\bFor\s+(?:Output|Append|Binary|Random)\b", RegexOptions.IgnoreCase))
             {
                 res.Reasons.Add("包含文件删除或外部磁盘写入语句 (Kill/FileCopy/Open For Output)");
                 if (string.IsNullOrEmpty(res.TargetDetail)) res.TargetDetail = "涉及外部文件写入/删除";
                 if (string.IsNullOrEmpty(res.RiskCode))
                 {
-                    res.RiskCode = Regex.IsMatch(cleanCode, @"\bKill\b", RegexOptions.IgnoreCase) ? "delete_file" : "file_io";
+                    res.RiskCode = Regex.IsMatch(keywordCode, @"\bKill\b", RegexOptions.IgnoreCase) ? "delete_file" : "file_io";
                 }
             }
 
@@ -148,24 +133,25 @@ namespace LeeExcel
 
             // 3. L1 规则判定：有写操作
             bool hasWrite =
-                Regex.IsMatch(cleanCode, @"\.(?:Value|Value2|Formula|FormulaR1C1|Formula2)\s*=", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\.(?:Interior|Font|Borders)\b", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\.(?:Clear|ClearContents|ClearFormats)\b", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"(?:Rows|Columns)\s*\([^)]*\)\s*\.(?:Insert|Delete)", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\.(?:NumberFormat|NumberFormatLocal)\s*=", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\.(?:RowHeight|ColumnWidth)\s*=", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\bRange\s*\([^)]*\)\s*=", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\.Cells\s*\([^)]*\)\s*=", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\.(?:AddComment|WrapText|Merge|UnMerge)\b", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"(?:Charts|ChartObjects|Shapes)\s*\.\s*Add", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\.(?:EntireRow|EntireColumn)\b", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\.(?:Sort|SortSpecial)\b", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\.(?:Copy|Cut)\b", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\.(?:Paste|PasteSpecial)\b", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\.(?:Name)\s*=", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\.(?:Group|Ungroup)\b", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\.(?:AutoFill|Replace)\b", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(cleanCode, @"\.(?:ListObjects|PivotTables|PivotCaches|QueryTables|Tables)\s*\.\s*(?:Add|Create)\b", RegexOptions.IgnoreCase);
+                Regex.IsMatch(keywordCode, @"\.(?:Value|Value2|Formula|FormulaR1C1|Formula2)\s*=", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.(?:Interior|Font|Borders)\b", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.(?:Clear|ClearContents|ClearFormats)\b", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"(?:Rows|Columns)\s*\([^)]*\)\s*\.(?:Insert|Delete)", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.(?:NumberFormat|NumberFormatLocal)\s*=", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.(?:RowHeight|ColumnWidth)\s*=", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\bRange\s*\([^)]*\)\s*=", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.Cells\s*\([^)]*\)\s*=", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.(?:AddComment|WrapText|Merge|UnMerge)\b", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"(?:Charts|ChartObjects|Shapes|Worksheets|Sheets)\s*\.\s*Add\b", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.\s*Save\b", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.(?:EntireRow|EntireColumn)\b", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.(?:Sort|SortSpecial)\b", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.(?:Copy|Cut)\b", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.(?:Paste|PasteSpecial)\b", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.(?:Name)\s*=", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.(?:Group|Ungroup)\b", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.(?:AutoFill|Replace)\b", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(keywordCode, @"\.(?:ListObjects|PivotTables|PivotCaches|QueryTables|Tables)\s*\.\s*(?:Add|Create)\b", RegexOptions.IgnoreCase);
 
             if (hasWrite)
             {
@@ -188,6 +174,103 @@ namespace LeeExcel
             return res;
         }
 
+        private static bool HasNonCellObjectDelete(string keywordCode)
+        {
+            if (string.IsNullOrEmpty(keywordCode)) return false;
+            MatchCollection matches = Regex.Matches(keywordCode, @"([A-Za-z0-9_\)\.\s]+?)\.\s*Delete\b", RegexOptions.IgnoreCase);
+            foreach (Match m in matches)
+            {
+                string receiver = m.Groups[1].Value.Trim();
+                // 明确的单元格/行列/选区/样式/图表局部删除归属 L1（可由快照撤销），其余对象（如 ws.Delete / sh.Delete）保守升级为 L2
+                if (Regex.IsMatch(receiver, @"(?:^|\.)(?:Range|Cells|Rows|Columns|EntireRow|EntireColumn|Selection|ListRows|ListColumns|ListObjects|Shapes|ChartObjects|FormatConditions|Comments|Names|Hyperlinks|SparklineGroups|DataBodyRange)\s*(?:\([^)]*\))?$", RegexOptions.IgnoreCase))
+                {
+                    continue;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        private static List<string> PreprocessVbaLines(string vbaCode)
+        {
+            string normalized = vbaCode.Replace("\r\n", "\n").Replace("\r", "\n");
+            string[] rawLines = normalized.Split('\n');
+            var result = new List<string>();
+            var logicalLine = new StringBuilder();
+
+            foreach (var raw in rawLines)
+            {
+                string stripped = StripCommentFromLine(raw).Trim();
+                if (string.IsNullOrEmpty(stripped))
+                {
+                    if (logicalLine.Length > 0)
+                    {
+                        result.Add(logicalLine.ToString().Trim());
+                        logicalLine.Length = 0;
+                    }
+                    continue;
+                }
+
+                // 合法 VBA 行尾续行符：下划线前必须有空白（或整行仅为 _）
+                bool hasContinuation = stripped.Length >= 2 &&
+                                       stripped[stripped.Length - 1] == '_' &&
+                                       char.IsWhiteSpace(stripped[stripped.Length - 2]);
+                if (hasContinuation)
+                {
+                    string withoutUnderscore = stripped.Substring(0, stripped.Length - 1).TrimEnd();
+                    if (logicalLine.Length > 0 && withoutUnderscore.Length > 0) logicalLine.Append(' ');
+                    logicalLine.Append(withoutUnderscore);
+                }
+                else
+                {
+                    if (logicalLine.Length > 0) logicalLine.Append(' ');
+                    logicalLine.Append(stripped);
+                    result.Add(logicalLine.ToString().Trim());
+                    logicalLine.Length = 0;
+                }
+            }
+
+            if (logicalLine.Length > 0)
+            {
+                result.Add(logicalLine.ToString().Trim());
+            }
+
+            return result;
+        }
+
+        private static string StripCommentFromLine(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return "";
+            string trimmedStart = line.TrimStart();
+            if (trimmedStart.StartsWith("'") ||
+                trimmedStart.Equals("Rem", StringComparison.OrdinalIgnoreCase) ||
+                trimmedStart.StartsWith("Rem ", StringComparison.OrdinalIgnoreCase) ||
+                trimmedStart.StartsWith("Rem\t", StringComparison.OrdinalIgnoreCase))
+            {
+                return "";
+            }
+
+            bool inString = false;
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (c == '"')
+                {
+                    if (inString && i + 1 < line.Length && line[i + 1] == '"')
+                    {
+                        i++;
+                        continue;
+                    }
+                    inString = !inString;
+                }
+                else if (!inString && c == '\'')
+                {
+                    return line.Substring(0, i);
+                }
+            }
+            return line;
+        }
+
         private static bool HasMultiStatementColon(string line)
         {
             bool inQuote = false;
@@ -196,6 +279,11 @@ namespace LeeExcel
                 char c = line[i];
                 if (c == '"')
                 {
+                    if (inQuote && i + 1 < line.Length && line[i + 1] == '"')
+                    {
+                        i++;
+                        continue;
+                    }
                     inQuote = !inQuote;
                 }
                 else if (!inQuote && c == ':')
@@ -216,6 +304,12 @@ namespace LeeExcel
         {
             int idx = line.IndexOf('=');
             return idx >= 0 ? line.Substring(idx + 1).Trim() : "";
+        }
+
+        private static bool ContainsSuspiciousMutationToken(string line)
+        {
+            string codeNoStr = StripStringLiterals(line);
+            return Regex.IsMatch(codeNoStr, @"\.\s*(?:Add|Add2|Delete|Insert|Clear|ClearContents|ClearFormats|Copy|Cut|Paste|PasteSpecial|Sort|SortSpecial|Group|Ungroup|AutoFill|Replace|Save|SaveAs|SaveCopyAs|Close|Protect|Unprotect|Move|Merge|UnMerge|Create|Run|Execute)\b", RegexOptions.IgnoreCase);
         }
 
         private static bool IsClearlyReadOnlyValueExpression(string line)
@@ -276,6 +370,12 @@ namespace LeeExcel
 
                 // 遇到冒号分隔的多语句行，直接判定为非纯读 (返回 false)
                 if (HasMultiStatementColon(line))
+                {
+                    return false;
+                }
+
+                // 任何行包含可疑写/变更方法（即便藏在 If/With/MsgBox/Debug.Print 表达式内），立即拒绝 L0
+                if (ContainsSuspiciousMutationToken(line))
                 {
                     return false;
                 }

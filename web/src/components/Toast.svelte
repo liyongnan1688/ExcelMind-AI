@@ -1,10 +1,14 @@
 <script lang="ts">
-  import { toastStore, dismissToast } from '../services/toast';
+  import { onDestroy } from 'svelte';
+  import { toastStore, dismissToast, type ToastItem } from '../services/toast';
   import { CheckCircle2, XCircle, Info, X } from 'lucide-svelte';
 
-  let items = $state([]);
-  toastStore.subscribe((val) => {
+  let items = $state<ToastItem[]>([]);
+  const unsubscribeToast = toastStore.subscribe((val) => {
     items = val;
+  });
+  onDestroy(() => {
+    unsubscribeToast();
   });
 </script>
 

@@ -600,6 +600,7 @@ namespace LeeExcel
                 jobId = jobDef.jobId,
                 status = "running",
                 totalFiles = jobDef.files.Count,
+                pendingCount = jobDef.files.Count,
                 startTime = DateTime.Now.ToString("o"),
                 riskNotice = FIXED_REFERENCE_RISK_NOTICE
             };
@@ -620,6 +621,10 @@ namespace LeeExcel
 
             lock (_stateLock)
             {
+                if (_jobHistory.ContainsKey(jobDef.jobId) && _jobHistory[jobDef.jobId] != null)
+                {
+                    summary.cancelRequestedAt = _jobHistory[jobDef.jobId].cancelRequestedAt;
+                }
                 _currentRunningJobId = jobDef.jobId;
                 _jobHistory[jobDef.jobId] = summary;
             }
@@ -632,77 +637,81 @@ namespace LeeExcel
                 jobDef.jobId
             );
 
-            try
-            {
-                if (!Directory.Exists(baseWorkDir))
-                {
-                    Directory.CreateDirectory(baseWorkDir);
-                }
-            }
-            catch (Exception exDir)
-            {
-                summary.status = "stopped_on_error";
-                summary.endTime = DateTime.Now.ToString("o");
-                for (int i = 0; i < summary.fileResults.Count; i++)
-                {
-                    summary.fileResults[i].status = "blocked";
-                    summary.fileResults[i].failureStage = "copy_creation";
-                    summary.fileResults[i].error = "无法创建隔离工作副本临时目录: " + exDir.Message;
-                }
-                summary.blockedCount = summary.fileResults.Count;
-                return summary;
-            }
-
-            // 解析结构化参数（复用 R2c 契约）
-            List<VbaParameterInput> parsedParams = null;
-            if (!string.IsNullOrEmpty(jobDef.parametersJson))
-            {
-                string pRaw = jobDef.parametersJson.Trim();
-                try
-                {
-                    if (pRaw.StartsWith("["))
-                    {
-                        parsedParams = SimpleJson.DeserializeList<VbaParameterInput>(pRaw);
-                    }
-                    else if (pRaw.StartsWith("{"))
-                    {
-                        var dict = SimpleJson.ParseFlatObject(pRaw);
-                        if (dict != null)
-                        {
-                            parsedParams = new List<VbaParameterInput>();
-                            foreach (var kvp in dict)
-                            {
-                                parsedParams.Add(new VbaParameterInput
-                                {
-                                    name = kvp.Key,
-                                    value = kvp.Value
-                                });
-                            }
-                        }
-                    }
-                }
-                catch { }
-            }
-
-            // 保存并临时调整宿主交互静默状态（防止密码、链接更新等交互弹窗导致队列无限挂死）
             bool origDisplayAlerts = true;
             bool origAskToUpdateLinks = true;
-            try
-            {
-                if (app != null)
-                {
-                    origDisplayAlerts = (bool)app.DisplayAlerts;
-                    origAskToUpdateLinks = (bool)app.AskToUpdateLinks;
-                    app.DisplayAlerts = false;
-                    app.AskToUpdateLinks = false;
-                }
-            }
-            catch { }
-
             bool stopTriggered = false;
 
             try
             {
+                try
+                {
+                    if (!Directory.Exists(baseWorkDir))
+                    {
+                        Directory.CreateDirectory(baseWorkDir);
+                    }
+                }
+                catch (Exception exDir)
+                {
+                    lock (_stateLock)
+                    {
+                        summary.status = "stopped_on_error";
+                        summary.endTime = DateTime.Now.ToString("o");
+                        for (int i = 0; i < summary.fileResults.Count; i++)
+                        {
+                            summary.fileResults[i].status = "blocked";
+                            summary.fileResults[i].failureStage = "copy_creation";
+                            summary.fileResults[i].error = "无法创建隔离工作副本临时目录: " + exDir.Message;
+                        }
+                        summary.blockedCount = summary.fileResults.Count;
+                        summary.pendingCount = 0;
+                    }
+                    return summary;
+                }
+
+                // 解析结构化参数（复用 R2c 契约）
+                List<VbaParameterInput> parsedParams = null;
+                if (!string.IsNullOrEmpty(jobDef.parametersJson))
+                {
+                    string pRaw = jobDef.parametersJson.Trim();
+                    try
+                    {
+                        if (pRaw.StartsWith("["))
+                        {
+                            parsedParams = SimpleJson.DeserializeList<VbaParameterInput>(pRaw);
+                        }
+                        else if (pRaw.StartsWith("{"))
+                        {
+                            var dict = SimpleJson.ParseFlatObject(pRaw);
+                            if (dict != null)
+                            {
+                                parsedParams = new List<VbaParameterInput>();
+                                foreach (var kvp in dict)
+                                {
+                                    parsedParams.Add(new VbaParameterInput
+                                    {
+                                        name = kvp.Key,
+                                        value = kvp.Value
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                // 仅对实际执行批量任务的 runningApp 调整静默状态；若已创建独立后台实例，绝不触碰用户前台 app！
+                try
+                {
+                    if (!createdOwnExcel && runningApp != null)
+                    {
+                        origDisplayAlerts = (bool)runningApp.DisplayAlerts;
+                        origAskToUpdateLinks = (bool)runningApp.AskToUpdateLinks;
+                        runningApp.DisplayAlerts = false;
+                        runningApp.AskToUpdateLinks = false;
+                    }
+                }
+                catch { }
+
                 // 逐文件严格串行流水线
                 for (int i = 0; i < jobDef.files.Count; i++)
                 {
@@ -712,10 +721,14 @@ namespace LeeExcel
                     // 1. 任务边界取消检查
                     if (IsCancelRequested(jobDef.jobId))
                     {
-                        taskResult.status = "cancelled";
-                        taskResult.failureStage = null;
-                        taskResult.error = "任务已根据用户请求安全取消。";
-                        summary.cancelledCount++;
+                        lock (_stateLock)
+                        {
+                            taskResult.status = "cancelled";
+                            taskResult.failureStage = null;
+                            taskResult.error = "任务已根据用户请求安全取消。";
+                            summary.cancelledCount++;
+                            if (summary.pendingCount > 0) summary.pendingCount--;
+                        }
                         continue;
                     }
 
@@ -725,48 +738,55 @@ namespace LeeExcel
                         continue;
                     }
 
-                    taskResult.status = "running";
+                    lock (_stateLock)
+                    {
+                        taskResult.status = "running";
+                    }
                     var sw = System.Diagnostics.Stopwatch.StartNew();
 
                     // 执行逐文件安全流水线
                     ExecuteSingleFileTask(jobDef, fileItem, taskResult, baseWorkDir, runningApp, parsedParams);
 
                     sw.Stop();
-                    taskResult.elapsedMs = sw.ElapsedMilliseconds;
+                    lock (_stateLock)
+                    {
+                        taskResult.elapsedMs = sw.ElapsedMilliseconds;
+                        if (summary.pendingCount > 0) summary.pendingCount--;
 
-                    // 状态分类统计
-                    if (taskResult.status == "success")
-                    {
-                        summary.successCount++;
-                    }
-                    else if (taskResult.status == "failed")
-                    {
-                        summary.failedCount++;
-                        if (jobDef.stopOnError)
+                        // 状态分类统计
+                        if (taskResult.status == "success")
                         {
-                            stopTriggered = true;
+                            summary.successCount++;
                         }
-                    }
-                    else if (taskResult.status == "blocked")
-                    {
-                        summary.blockedCount++;
-                        if (jobDef.stopOnError)
+                        else if (taskResult.status == "failed")
                         {
-                            stopTriggered = true;
+                            summary.failedCount++;
+                            if (jobDef.stopOnError)
+                            {
+                                stopTriggered = true;
+                            }
                         }
-                    }
-                    else if (taskResult.status == "cancelled")
-                    {
-                        summary.cancelledCount++;
+                        else if (taskResult.status == "blocked")
+                        {
+                            summary.blockedCount++;
+                            if (jobDef.stopOnError)
+                            {
+                                stopTriggered = true;
+                            }
+                        }
+                        else if (taskResult.status == "cancelled")
+                        {
+                            summary.cancelledCount++;
+                        }
                     }
                 }
             }
             finally
             {
-                // 恢复宿主原始状态
+                // 恢复宿主原始状态（仅恢复 runningApp；独立后台实例将在下方安全退出释放）
                 try
                 {
-                    if (runningApp != null)
+                    if (!createdOwnExcel && runningApp != null)
                     {
                         runningApp.DisplayAlerts = origDisplayAlerts;
                         runningApp.AskToUpdateLinks = origAskToUpdateLinks;
@@ -990,9 +1010,17 @@ namespace LeeExcel
 
                 try
                 {
-                    // 先保存工作副本
+                    // 先保存并关闭工作副本释放 Windows 文件排他锁，再复制到最终输出路径
                     targetWb.Save();
-                    // 复制到最终输出路径
+                    try
+                    {
+                        targetWb.Close(false);
+                    }
+                    finally
+                    {
+                        try { Marshal.ReleaseComObject(targetWb); } catch { }
+                        targetWb = null;
+                    }
                     File.Copy(workingCopyPath, finalOutputPath, false);
                 }
                 catch (Exception exSave)

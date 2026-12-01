@@ -538,11 +538,18 @@ namespace LeeExcel
                 item.value = (bool)rawVal;
                 item.displayText = ((bool)rawVal) ? "TRUE" : "FALSE";
             }
+            else if (rawVal is int && IsExcelComErrorCode((int)rawVal))
+            {
+                string errText = MapExcelComErrorCode((int)rawVal);
+                item.valueType = "error";
+                item.value = errText;
+                item.displayText = errText;
+            }
             else if (rawVal is double || rawVal is float || rawVal is decimal || rawVal is int || rawVal is long)
             {
                 item.valueType = "number";
                 item.value = rawVal;
-                item.displayText = rawVal.ToString();
+                item.displayText = Convert.ToString(rawVal, System.Globalization.CultureInfo.InvariantCulture);
             }
             else if (rawVal is string)
             {
@@ -569,6 +576,40 @@ namespace LeeExcel
             }
 
             return item;
+        }
+
+        private static bool IsExcelComErrorCode(int code)
+        {
+            switch (code)
+            {
+                case -2146826288: // #NULL!
+                case -2146826281: // #DIV/0!
+                case -2146826273: // #VALUE!
+                case -2146826265: // #REF!
+                case -2146826259: // #NAME?
+                case -2146826252: // #NUM!
+                case -2146826246: // #N/A
+                case -2146826245: // #GETTING_DATA
+                    return true;
+                default:
+                    return code <= -2146826200 && code >= -2146826300;
+            }
+        }
+
+        private static string MapExcelComErrorCode(int code)
+        {
+            switch (code)
+            {
+                case -2146826288: return "#NULL!";
+                case -2146826281: return "#DIV/0!";
+                case -2146826273: return "#VALUE!";
+                case -2146826265: return "#REF!";
+                case -2146826259: return "#NAME?";
+                case -2146826252: return "#NUM!";
+                case -2146826246: return "#N/A";
+                case -2146826245: return "#GETTING_DATA";
+                default: return "#ERROR(" + code + ")";
+            }
         }
 
         private static string GetColumnLetter(int colIndex)

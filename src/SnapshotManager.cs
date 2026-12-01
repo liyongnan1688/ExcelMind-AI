@@ -78,9 +78,21 @@ namespace LeeExcel
             return folder;
         }
 
+        private static bool IsSafeSnapshotId(string snapshotId)
+        {
+            if (string.IsNullOrEmpty(snapshotId) || snapshotId.Length > 128) return false;
+            for (int i = 0; i < snapshotId.Length; i++)
+            {
+                char c = snapshotId[i];
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+                if (!ok) return false;
+            }
+            return true;
+        }
+
         public static bool SnapshotExists(string fullPath, string snapshotId)
         {
-            if (string.IsNullOrEmpty(snapshotId)) return false;
+            if (!IsSafeSnapshotId(snapshotId)) return false;
             try
             {
                 if (!string.IsNullOrEmpty(fullPath))
@@ -274,7 +286,14 @@ namespace LeeExcel
                 try { isDirty = !(bool)currentWorkbook.Saved; } catch { }
 
                 bool rescueSuccess = false;
-                string rescueFileName = "rescue_before_restore_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".xlsx";
+                string origExt = ".xlsx";
+                try
+                {
+                    string ext = Path.GetExtension(originalPath);
+                    if (!string.IsNullOrWhiteSpace(ext)) origExt = ext;
+                }
+                catch { }
+                string rescueFileName = "rescue_before_restore_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + origExt;
                 string rescueFullPath = Path.Combine(folder, rescueFileName);
                 try
                 {

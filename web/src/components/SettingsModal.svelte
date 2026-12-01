@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { X, Check, KeyRound, Globe, Cpu, ShieldCheck, Download, AlertCircle, RefreshCw, FileText, CheckCircle2 } from 'lucide-svelte';
   import { PRESET_PROVIDERS, loadLlmConfig, saveLlmConfig, type LlmConfig } from '../services/config';
   import { bridge, type DiagnosticsPreviewResult, type DiagnosticsExportResult } from '../services/bridge';
@@ -8,6 +9,14 @@
   let activeTab: 'api' | 'diagnostics' = 'api';
   let config: LlmConfig = loadLlmConfig();
   let savedAlert = false;
+  let saveCloseTimer: ReturnType<typeof setTimeout> | null = null;
+
+  onDestroy(() => {
+    if (saveCloseTimer) {
+      clearTimeout(saveCloseTimer);
+      saveCloseTimer = null;
+    }
+  });
 
   // 诊断状态
   let diagLoading = false;
@@ -26,9 +35,12 @@
   }
 
   function handleSave() {
+    if (savedAlert) return;
     saveLlmConfig(config);
     savedAlert = true;
-    setTimeout(() => {
+    if (saveCloseTimer) clearTimeout(saveCloseTimer);
+    saveCloseTimer = setTimeout(() => {
+      saveCloseTimer = null;
       savedAlert = false;
       onClose();
     }, 800);

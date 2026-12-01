@@ -36,7 +36,8 @@ export function classifyExecutionTrack(
   selectionSnapshot?: SelectionSnapshot,
   hasReferencedMacro: boolean = false
 ): DecisionResult {
-  const p = (prompt || '').trim().toLowerCase();
+  const rawPrompt = (prompt || '').trim();
+  const p = rawPrompt.toLowerCase();
 
   // 1. 如果显式引用了前序宏，说明意图是延续或修改宏，锁定 Track B
   if (hasReferencedMacro) {
@@ -50,8 +51,8 @@ export function classifyExecutionTrack(
   // 2. 检查是否为公式血缘与依赖审计意图 (中英双语)
   const formulaAuditKeywords = /(依赖|血缘|谁引用了|引用了谁|从属|前序|公式解释|白话解释|为什么报错|#n\/a|#div\/0|#value|公式体检|查错|precedent|dependent|trace|formula\s*audit|audit\s*formula)/i;
   if (formulaAuditKeywords.test(p)) {
-    const cellMatch = p.match(/([a-zA-Z]{1,3}[0-9]{1,7})/);
-    const cellAddr = cellMatch ? cellMatch[1].toUpperCase() : (selectionSnapshot?.context?.address?.split(':')[0] || 'A1');
+    const cellMatch = rawPrompt.match(/(?<![a-zA-Z0-9_])(\$?[a-zA-Z]{1,3}\$?[0-9]{1,7})(?![a-zA-Z0-9_])/);
+    const cellAddr = cellMatch ? cellMatch[1].replace(/\$/g, '').toUpperCase() : (selectionSnapshot?.context?.address?.split(':')[0] || 'A1');
     const sheet = selectionSnapshot?.context?.sheetName || '';
 
     return {
@@ -85,11 +86,12 @@ export function classifyExecutionTrack(
   // 4. 检查是否为外部数据接入 / 开放数据源读取
   const mcpKeywords = /(http|api|json|csv|外部数据|抓取|接入接口|external\s*data|fetch\s*data)/i;
   if (mcpKeywords.test(p) && (p.includes('http://') || p.includes('https://') || p.includes('.csv') || p.includes('.json'))) {
-    const urlMatch = p.match(/(https?:\/\/[^\s"'<>]+)/i);
-    const pathMatch = p.match(/([a-zA-Z]:\\[^\s"'<>]+\.(?:csv|json))/i);
+    const urlMatch = rawPrompt.match(/(https?:\/\/[^\s"'<>]+)/i);
+    const pathMatch = rawPrompt.match(/([a-zA-Z]:\\[^\s"'<>]+\.(?:csv|json))/i);
     const target = urlMatch ? urlMatch[1] : (pathMatch ? pathMatch[1] : '');
 
     if (target) {
+      const targetLower = target.toLowerCase();
       return {
         track: 'TRACK_A_MCP',
         confidence: 0.85,
@@ -97,7 +99,7 @@ export function classifyExecutionTrack(
         suggestedMcpCall: {
           toolName: TOOL_REGISTRY.excel_preview_external_data.name,
           arguments: {
-            sourceType: target.startsWith('http') ? 'http' : (target.endsWith('.csv') ? 'csv' : 'json'),
+            sourceType: targetLower.startsWith('http') ? 'http' : (targetLower.endsWith('.csv') ? 'csv' : 'json'),
             pathOrUrl: target,
           },
         },

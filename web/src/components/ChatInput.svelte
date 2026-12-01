@@ -214,8 +214,11 @@
     ++refreshSeq; // 废弃正在途中的刷新响应
   }
 
+  let isSubmitting = false;
+
   async function handleSubmit(overrideMode?: 'AUTOMATION' | 'CHAT') {
-    if (!inputText.trim() || disabled || isRefreshingArea) return;
+    if (!inputText.trim() || disabled || isRefreshingArea || isSubmitting) return;
+    isSubmitting = true;
     const text = inputText.trim();
     const modeToSend = overrideMode || currentMode;
     if (overrideMode && overrideMode !== currentMode) {
@@ -225,10 +228,14 @@
     try {
       let snapshot: SelectionSnapshot | undefined = undefined;
       if (selectionContext) {
-        const { promptText, auditSummary } = formatSelectionContextForPrompt(selectionContext, sendOptions);
+        const effectiveOptions = {
+          ...sendOptions,
+          includeFormulas: sendOptions.includeSamples ? sendOptions.includeFormulas : false,
+        };
+        const { promptText, auditSummary } = formatSelectionContextForPrompt(selectionContext, effectiveOptions);
         snapshot = {
           context: selectionContext,
-          options: { ...sendOptions },
+          options: effectiveOptions,
           formattedText: promptText,
           summary: auditSummary,
         };
@@ -252,6 +259,8 @@
     } catch (err: any) {
       console.error('[ChatInput] 组装发送请求异常:', err);
       selectionError = '发送请求异常: ' + (err?.message || err);
+    } finally {
+      isSubmitting = false;
     }
   }
 
@@ -408,7 +417,15 @@
           <span>首行为表头</span>
         </label>
         <label class="option-label" title="是否发送前几行样本数据值（默认仅发送结构与坐标）">
-          <input type="checkbox" bind:checked={sendOptions.includeSamples} />
+          <input
+            type="checkbox"
+            bind:checked={sendOptions.includeSamples}
+            on:change={() => {
+              if (!sendOptions.includeSamples) {
+                sendOptions.includeFormulas = false;
+              }
+            }}
+          />
           <span class={sendOptions.includeSamples ? 'highlight-text' : ''}>含样本值 (前{selectionContext.sampleRowCount}行)</span>
         </label>
         <label class="option-label {sendOptions.includeSamples ? '' : 'disabled-opt'}" title="是否在样本中附加单元格公式（如 =SUM(...)）">

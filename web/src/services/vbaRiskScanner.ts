@@ -19,11 +19,94 @@ export interface VbaRiskAnalysis {
   targetDetail?: string;
 }
 
+function stripCommentFromLine(line: string): string {
+  if (!line) return '';
+  const trimmedStart = line.trimStart();
+  if (
+    trimmedStart.startsWith("'") ||
+    /^rem(?:\s|$)/i.test(trimmedStart)
+  ) {
+    return '';
+  }
+
+  let inString = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === '"') {
+      if (inString && i + 1 < line.length && line[i + 1] === '"') {
+        i++;
+        continue;
+      }
+      inString = !inString;
+    } else if (!inString && c === "'") {
+      return line.substring(0, i);
+    }
+  }
+  return line;
+}
+
+function preprocessVbaLines(vbaCode: string): string[] {
+  const rawLines = vbaCode.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const result: string[] = [];
+  let logicalLine = '';
+
+  for (const raw of rawLines) {
+    const stripped = stripCommentFromLine(raw).trim();
+    if (!stripped) {
+      if (logicalLine.trim()) {
+        result.push(logicalLine.trim());
+        logicalLine = '';
+      }
+      continue;
+    }
+
+    const hasContinuation = stripped.length >= 2 && stripped.endsWith('_') && /\s/.test(stripped[stripped.length - 2]);
+    if (hasContinuation) {
+      const withoutUnderscore = stripped.slice(0, -1).trimEnd();
+      logicalLine = logicalLine ? `${logicalLine} ${withoutUnderscore}` : withoutUnderscore;
+    } else {
+      logicalLine = logicalLine ? `${logicalLine} ${stripped}` : stripped;
+      result.push(logicalLine.trim());
+      logicalLine = '';
+    }
+  }
+
+  if (logicalLine.trim()) {
+    result.push(logicalLine.trim());
+  }
+  return result;
+}
+
+function stripStringLiterals(code: string): string {
+  if (!code) return '';
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i];
+    if (c === '"') {
+      if (inString && i + 1 < code.length && code[i + 1] === '"') {
+        i++;
+        out += ' ';
+        continue;
+      }
+      inString = !inString;
+      out += ' ';
+      continue;
+    }
+    out += inString ? ' ' : c;
+  }
+  return out;
+}
+
 function hasMultiStatementColon(line: string): boolean {
   let inQuote = false;
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
     if (c === '"') {
+      if (inQuote && i + 1 < line.length && line[i + 1] === '"') {
+        i++;
+        continue;
+      }
       inQuote = !inQuote;
     } else if (!inQuote && c === ':') {
       if (i + 1 < line.length && line[i + 1] === '=') {
@@ -36,6 +119,56 @@ function hasMultiStatementColon(line: string): boolean {
   return false;
 }
 
+function hasNonCellObjectDelete(keywordCode: string): boolean {
+  const re = /([A-Za-z0-9_).\s]+?)\.\s*Delete\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(keywordCode)) !== null) {
+    const receiver = (m[1] || '').trim();
+    if (
+      /(?:^|\.)(?:Range|Cells|Rows|Columns|EntireRow|EntireColumn|Selection|ListRows|ListColumns|ListObjects|Shapes|ChartObjects|FormatConditions|Comments|Names|Hyperlinks|SparklineGroups|DataBodyRange)\s*(?:\([^)]*\))?$/i.test(
+        receiver
+      )
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function containsSuspiciousMutationToken(line: string): boolean {
+  const codeNoStr = stripStringLiterals(line);
+  return /\.\s*(?:Add|Add2|Delete|Insert|Clear|ClearContents|ClearFormats|Copy|Cut|Paste|PasteSpecial|Sort|SortSpecial|Group|Ungroup|AutoFill|Replace|Save|SaveAs|SaveCopyAs|Close|Protect|Unprotect|Move|Merge|UnMerge|Create|Run|Execute)\b/i.test(
+    codeNoStr
+  );
+}
+
+function isClearlyReadOnlyValueExpression(line: string): boolean {
+  const idx = line.indexOf('=');
+  if (idx < 0) return false;
+  const rhs = line.slice(idx + 1).trim();
+  if (!rhs) return false;
+
+  if (/^(?:"(?:""|[^"])*"|'(?:''|[^'])*'|[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|True|False|Nothing|Empty|Null)$/i.test(rhs)) {
+    return true;
+  }
+
+  return /^(?:Application\.)?(?:(?:ActiveSheet|ActiveCell|Selection|ThisWorkbook|ActiveWorkbook|Worksheets\s*\([^)]*\)|Sheets\s*\([^)]*\)|Range\s*\(.*\)|Cells\s*\([^)]*\))(?:\.(?:Range|Cells)\s*\(.*\))?\.(?:Value2?|Text|Formula|FormulaR1C1|Address|Row|Column|Count|Name|Path|FullName))$/i.test(
+    rhs
+  );
+}
+
+function isClearlyReadOnlySetExpression(line: string): boolean {
+  const idx = line.indexOf('=');
+  if (idx < 0) return false;
+  const rhs = line.slice(idx + 1).trim();
+  if (!rhs) return false;
+
+  return /^(?:Nothing|ActiveSheet|ActiveCell|Selection|ThisWorkbook|ActiveWorkbook|(?:Application\.)?(?:Worksheets|Sheets|Range|Cells)\s*\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*\.(?:Worksheets|Sheets|Range|Cells)\s*\([^)]*\))$/i.test(
+    rhs
+  );
+}
+
 export function classifyVbaRisk(vbaCode: string, targetWorkbookFullName?: string): VbaRiskAnalysis {
   if (!vbaCode || !vbaCode.trim()) {
     return {
@@ -44,67 +177,79 @@ export function classifyVbaRisk(vbaCode: string, targetWorkbookFullName?: string
     };
   }
 
-  // 预处理：移除注释行，防止注释里的关键词误触发
-  const codeLines = vbaCode.split('\n');
-  const codeWithoutComments = codeLines
-    .map(line => {
-      const trimmed = line.trim();
-      if (trimmed.startsWith("'") || trimmed.toLowerCase().startsWith('rem ')) {
-        return '';
-      }
-      // 移除行尾注释 (简单去除单引号后内容，注意避免字面量内的单引号)
-      const quoteIndex = line.indexOf("'");
-      if (quoteIndex >= 0) {
-        // 如果前面双引号数量是偶数，说明单引号在字符串外
-        const prefix = line.substring(0, quoteIndex);
-        const doubleQuotesCount = (prefix.match(/"/g) || []).length;
-        if (doubleQuotesCount % 2 === 0) {
-          return prefix;
-        }
-      }
-      return line;
-    })
-    .join('\n');
+  // 预处理：字符状态机移除注释并折叠合法 VBA 续行符
+  const cleanLines = preprocessVbaLines(vbaCode);
+  if (cleanLines.length === 0) {
+    return {
+      riskLevel: 'L0',
+      reasons: ['代码为空']
+    };
+  }
+
+  const codeWithoutComments = cleanLines.join('\n');
+  const keywordCode = stripStringLiterals(codeWithoutComments);
 
   const l2Reasons: string[] = [];
   let riskCode: string | undefined;
 
   // 1. 删除工作表 (不可逆)
-  if (/(?:Worksheets|Sheets)\s*\([^)]*\)\s*\.Delete/i.test(codeWithoutComments) ||
-      /(?:ActiveSheet|ThisWorkbook\.ActiveSheet)\.Delete/i.test(codeWithoutComments)) {
-    // 尝试提取被删除的工作表名
-    const match = codeWithoutComments.match(/(?:Worksheets|Sheets)\s*\(\s*["']([^"']+)["']\s*\)\s*\.Delete/i);
+  const isExplicitSheetDelete =
+    /(?:Worksheets|Sheets)\s*\([^)]*\)\s*\.\s*Delete\b/i.test(codeWithoutComments) ||
+    /(?:ActiveSheet|ThisWorkbook\.ActiveSheet)\s*\.\s*Delete\b/i.test(codeWithoutComments);
+  const isVariableSheetDelete = !isExplicitSheetDelete && hasNonCellObjectDelete(keywordCode);
+
+  if (isExplicitSheetDelete || isVariableSheetDelete) {
+    const match = codeWithoutComments.match(/(?:Worksheets|Sheets)\s*\(\s*["']([^"']+)["']\s*\)\s*\.\s*Delete\b/i);
     const sheetName = match ? match[1] : '工作表';
     l2Reasons.push(`包含删除工作表指令 (将删除工作表《${sheetName}》)`);
     riskCode = 'delete_sheet';
   }
 
-  // 2. 外部工作簿操作 (Open / SaveAs / Close)
-  if (/\bWorkbooks\s*\.\s*(?:Open|SaveAs|Close)\b/i.test(codeWithoutComments)) {
-    l2Reasons.push('包含外部工作簿打开/另存/关闭操作 (Workbooks.Open/SaveAs/Close)');
+  // 2. 外部/目标工作簿操作 (Open / SaveAs / SaveCopyAs / Close / Export / SendMail)
+  if (
+    /\bWorkbooks\s*(?:\([^)]*\))?\s*\.\s*(?:Open|OpenText|OpenXML|Add|SaveAs|SaveCopyAs|Close)\b/i.test(keywordCode) ||
+    /\.\s*(?:SaveAs|SaveCopyAs|Close|ExportAsFixedFormat|SendMail)\b/i.test(keywordCode)
+  ) {
+    l2Reasons.push('包含工作簿打开/另存/导出/关闭操作');
     if (!riskCode) riskCode = 'external_workbook';
   }
 
-  // 3. 高危外部 COM 对象 (FileSystemObject / 网络请求等)
-  if (/CreateObject\s*\(\s*["'](?:Scripting\.FileSystemObject|MSXML2\.[^"']+|WinHttp\.[^"']+|InternetExplorer\.Application|WScript\.Shell)["']/i.test(codeWithoutComments) ||
-      /New\s+FileSystemObject\b/i.test(codeWithoutComments)) {
-    l2Reasons.push('包含文件系统或外部网络组件调用 (FileSystemObject/WinHttp/Shell)');
+  // 3. 高危外部 COM、Shell、SendKeys、GetObject、CallByName、注册表与 Win32 API
+  if (
+    /\b(?:VBA\.)?(?:CreateObject|GetObject|Shell|SendKeys|CallByName|SaveSetting|DeleteSetting)\b/i.test(keywordCode) ||
+    /\bNew\s+(?:FileSystemObject|ADODB\.|Scripting\.|MSXML2\.|WinHttp\.|WScript\.)/i.test(keywordCode) ||
+    /^\s*(?:Public\s+|Private\s+|Friend\s+)?Declare\s+(?:PtrSafe\s+)?(?:Sub|Function)\b/im.test(keywordCode)
+  ) {
+    l2Reasons.push('包含外部 COM、FileSystemObject、Shell、SendKeys、GetObject、CallByName、注册表或 Win32 API 调用');
     if (!riskCode) riskCode = 'system_com';
   }
 
   // 4. 篡改代码工程 (VBProject)
-  if (/\b(?:VBProject|ThisWorkbook\.VBProject)\b/i.test(codeWithoutComments)) {
+  if (/\b(?:VBProject|ThisWorkbook\.VBProject)\b/i.test(keywordCode)) {
     l2Reasons.push('包含对 VBA 代码工程自身的访问与修改 (VBProject)');
     if (!riskCode) riskCode = 'modify_vbproject';
   }
 
-  // 5. 原生文件系统操作语句 (Kill / FileCopy / Name ... As ...)
-  if (/\b(?:Kill|FileCopy|RmDir)\b/i.test(codeWithoutComments) ||
-      /\bName\b\s+.+\s+\bAs\b/i.test(codeWithoutComments) ||
-      /\bOpen\b\s+["'][^"']+["']\s+For\s+(?:Output|Append|Binary)/i.test(codeWithoutComments)) {
+  // 5. 应用级动作、Excel4Macro、定时调度与外部跳转
+  if (
+    /\bApplication\s*\.\s*(?:Run|Quit|OnTime|ExecuteExcel4Macro)\b/i.test(keywordCode) ||
+    /\bExecuteExcel4Macro\b/i.test(keywordCode) ||
+    /(?:\.\s*)?FollowHyperlink\b/i.test(keywordCode) ||
+    /\b(?:ADODB|MSXML2|WinHttp|WScript)\.[A-Za-z_][A-Za-z0-9_]*/i.test(keywordCode)
+  ) {
+    l2Reasons.push('包含应用级执行、Excel4Macro、定时调度、退出、外部跳转或脚本对象调用');
+    if (!riskCode) riskCode = 'external_side_effect';
+  }
+
+  // 6. 原生文件系统操作语句 (Kill / FileCopy / RmDir / MkDir / SetAttr / Name ... As ... / Open ... For ...)
+  if (
+    /\b(?:Kill|FileCopy|RmDir|MkDir|ChDir|ChDrive|SetAttr)\b/i.test(keywordCode) ||
+    /\bName\b\s+.+\s+\bAs\b/i.test(keywordCode) ||
+    /\bOpen\b.+\bFor\s+(?:Output|Append|Binary|Random)\b/i.test(keywordCode)
+  ) {
     l2Reasons.push('包含文件删除或外部磁盘写入语句 (Kill/FileCopy/Open For Output)');
     if (!riskCode) {
-      riskCode = /\bKill\b/i.test(codeWithoutComments) ? 'delete_file' : 'file_io';
+      riskCode = /\bKill\b/i.test(keywordCode) ? 'delete_file' : 'file_io';
     }
   }
 
@@ -126,26 +271,26 @@ export function classifyVbaRisk(vbaCode: string, targetWorkbookFullName?: string
   }
 
   // 判定 L1: 普通写操作
-  const hasWriteOperation = 
-    /\.(?:Value|Value2|Formula|FormulaR1C1|Formula2)\s*=/i.test(codeWithoutComments) ||
-    /\.(?:Interior|Font|Borders)\b/i.test(codeWithoutComments) ||
-    /\.(?:Clear|ClearContents|ClearFormats)\b/i.test(codeWithoutComments) ||
-    /(?:Rows|Columns)\s*\([^)]*\)\s*\.(?:Insert|Delete)/i.test(codeWithoutComments) ||
-    /\.(?:NumberFormat|NumberFormatLocal)\s*=/i.test(codeWithoutComments) ||
-    /\.(?:RowHeight|ColumnWidth)\s*=/i.test(codeWithoutComments) ||
-    /\bRange\s*\([^)]*\)\s*=/i.test(codeWithoutComments) ||
-    /\.Cells\s*\([^)]*\)\s*=/i.test(codeWithoutComments) ||
-    /\.(?:AddComment|WrapText|Merge|UnMerge)\b/i.test(codeWithoutComments) ||
-    /(?:Charts|ChartObjects|Shapes)\s*\.\s*Add/i.test(codeWithoutComments) ||
-    /\.(?:EntireRow|EntireColumn)\b/i.test(codeWithoutComments) ||
-    /\.(?:Sort|SortSpecial)\b/i.test(codeWithoutComments) ||
-    /\.(?:Copy|Cut)\b/i.test(codeWithoutComments) ||
-    /\.(?:Paste|PasteSpecial)\b/i.test(codeWithoutComments) ||
-    /\.(?:Name)\s*=/i.test(codeWithoutComments) ||
-    /\.(?:Group|Ungroup)\b/i.test(codeWithoutComments) ||
-    /\.(?:AutoFill|Replace)\b/i.test(codeWithoutComments) ||
-    /\.(?:ListObjects|PivotTables|PivotCaches|QueryTables|Tables)\s*\.\s*(?:Add|Create)\b/i.test(codeWithoutComments) ||
-    /\bApplication\s*\.\s*Run\b/i.test(codeWithoutComments);
+  const hasWriteOperation =
+    /\.(?:Value|Value2|Formula|FormulaR1C1|Formula2)\s*=/i.test(keywordCode) ||
+    /\.(?:Interior|Font|Borders)\b/i.test(keywordCode) ||
+    /\.(?:Clear|ClearContents|ClearFormats)\b/i.test(keywordCode) ||
+    /(?:Rows|Columns)\s*\([^)]*\)\s*\.(?:Insert|Delete)/i.test(keywordCode) ||
+    /\.(?:NumberFormat|NumberFormatLocal)\s*=/i.test(keywordCode) ||
+    /\.(?:RowHeight|ColumnWidth)\s*=/i.test(keywordCode) ||
+    /\bRange\s*\([^)]*\)\s*=/i.test(keywordCode) ||
+    /\.Cells\s*\([^)]*\)\s*=/i.test(keywordCode) ||
+    /\.(?:AddComment|WrapText|Merge|UnMerge)\b/i.test(keywordCode) ||
+    /(?:Charts|ChartObjects|Shapes|Worksheets|Sheets)\s*\.\s*Add\b/i.test(keywordCode) ||
+    /\.\s*Save\b/i.test(keywordCode) ||
+    /\.(?:EntireRow|EntireColumn)\b/i.test(keywordCode) ||
+    /\.(?:Sort|SortSpecial)\b/i.test(keywordCode) ||
+    /\.(?:Copy|Cut)\b/i.test(keywordCode) ||
+    /\.(?:Paste|PasteSpecial)\b/i.test(keywordCode) ||
+    /\.(?:Name)\s*=/i.test(keywordCode) ||
+    /\.(?:Group|Ungroup)\b/i.test(keywordCode) ||
+    /\.(?:AutoFill|Replace)\b/i.test(keywordCode) ||
+    /\.(?:ListObjects|PivotTables|PivotCaches|QueryTables|Tables)\s*\.\s*(?:Add|Create)\b/i.test(keywordCode);
 
   if (hasWriteOperation) {
     return {
@@ -155,41 +300,42 @@ export function classifyVbaRisk(vbaCode: string, targetWorkbookFullName?: string
   }
 
   // 判定 L0: 严格纯读操作
-  const nonCommentLines = codeLines
-    .map(l => l.trim())
-    .filter(l => l && !l.startsWith("'") && !l.toLowerCase().startsWith('rem '));
-
-  const isStrictlyReadOnly = nonCommentLines.every(line => {
-    // 遇到冒号分隔的多语句行，直接判定为非纯读
+  const isStrictlyReadOnly = cleanLines.every(line => {
     if (hasMultiStatementColon(line)) {
+      return false;
+    }
+    if (containsSuspiciousMutationToken(line)) {
       return false;
     }
 
     // 过程控制/结构
-    if (/^(?:Public\s+|Private\s+|Friend\s+)?(?:Sub|Function)\b/i.test(line) ||
-        /^End\s+(?:Sub|Function)\b/i.test(line) ||
-        /^(?:Dim|Const|ReDim)\b/i.test(line) ||
-        /^Set\s+[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*(?!.*(?:\.Delete|\.Insert|\.Clear|\.Add|\.Copy|\.Paste|\.Sort|\.Group|\.Ungroup|\.AutoFill|\.Replace))/i.test(line) ||
-        // 控制流语句只允许换行块形式（行尾无后续执行语句），带 Then <语句> 的单行 If 一律不放行
-        /^If\b.+\bThen\s*$/i.test(line) ||
-        /^ElseIf\b.+\bThen\s*$/i.test(line) ||
-        /^Else\s*$/i.test(line) ||
-        /^End\s+If\s*$/i.test(line) ||
-        /^(?:For\b|Next\b|Do\b|Loop\b|While\b|Wend|Select\s+Case\b|Case\b|End\s+Select|With\b|End\s+With|Exit\s+(?:Sub|Function|For|Do))\b/i.test(line)) {
+    if (
+      /^(?:Public\s+|Private\s+|Friend\s+)?(?:Sub|Function)\b/i.test(line) ||
+      /^End\s+(?:Sub|Function)\b/i.test(line) ||
+      /^(?:Dim|Const|ReDim)\b/i.test(line) ||
+      /^If\b.+\bThen\s*$/i.test(line) ||
+      /^ElseIf\b.+\bThen\s*$/i.test(line) ||
+      /^Else\s*$/i.test(line) ||
+      /^End\s+If\s*$/i.test(line) ||
+      /^(?:For\b|Next\b|Do\b|Loop\b|While\b|Wend|Select\s+Case\b|Case\b|End\s+Select|With\b|End\s+With|Exit\s+(?:Sub|Function|For|Do))\b/i.test(line)
+    ) {
       return true;
     }
     // 纯读输出/检查
-    if (/^MsgBox\b/i.test(line) ||
-        /^Debug\.Print\b/i.test(line) ||
-        /^(?:Application\.)?StatusBar\s*=/i.test(line) ||
-        /^(?:Range|Cells|ActiveSheet|Worksheets|Sheets|ActiveCell|Selection)\b[^\.]*\.(?:Select|Activate)\b/i.test(line)) {
+    if (
+      /^MsgBox\b/i.test(line) ||
+      /^Debug\.Print\b/i.test(line) ||
+      /^(?:Application\.)?StatusBar\s*=/i.test(line) ||
+      /^(?:Range|Cells|ActiveSheet|Worksheets|Sheets|ActiveCell|Selection)\b[^\.]*\.(?:Select|Activate)\b/i.test(line)
+    ) {
       return true;
     }
-    // 局部变量赋值
-    if (/^[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*/i.test(line)) {
-      if (!/(?:\.Delete|\.Insert|\.Clear|\.Add|\.Copy|\.Paste|\.Sort|\.Group|\.Ungroup|\.AutoFill|\.Replace)\b/i.test(line)) {
-        return true;
-      }
+    // 仅接受可证明为读取的简单赋值与 Set
+    if (/^[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*/i.test(line) && isClearlyReadOnlyValueExpression(line)) {
+      return true;
+    }
+    if (/^Set\s+[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*/i.test(line) && isClearlyReadOnlySetExpression(line)) {
+      return true;
     }
     return false;
   });

@@ -24,12 +24,24 @@ export function checkMacroSaveEligibility(
   code?: string
 ): MacroSaveEligibilityResult {
   const hasCode = Boolean(code && code.trim().length > 0);
+  const blockedPrecheck =
+    execution?.precheckStatus === 'failed' ||
+    execution?.precheckStatus === 'scope_risk_intercepted' ||
+    execution?.precheckStatus === 'risk_blocked' ||
+    execution?.precheckStatus === 'workbook_locked';
+  const blockedPhase =
+    execution?.executionPhase === 'intercepted_before_run' ||
+    execution?.executionPhase === 'blocked_by_lock' ||
+    execution?.executionPhase === 'runtime_hang' ||
+    execution?.executionPhase === 'hang_unconfirmed_locked';
   const isSaveEligible = Boolean(
     hasCode &&
     !isExecuting &&
     execution &&
+    !execution.needsConfirm &&
     !execution.error &&
-    execution.precheckStatus !== 'failed' &&
+    !blockedPrecheck &&
+    !blockedPhase &&
     !execution.readback?.otherWorkbooksAffected &&
     execution.verificationStatus !== 'failed'
   );
@@ -41,10 +53,16 @@ export function checkMacroSaveEligibility(
     reason = '无可保存的宏代码';
   } else if (!execution) {
     reason = '代码尚未执行，暂不可存为常用宏';
+  } else if (execution.needsConfirm) {
+    reason = '代码尚未确认执行，暂不可存为常用宏';
   } else if (execution.error) {
     reason = `代码执行遇到异常 (${execution.error})，不可存为常用宏`;
   } else if (execution.precheckStatus === 'failed') {
     reason = '代码编译预检失败，不可存为常用宏';
+  } else if (blockedPrecheck) {
+    reason = '代码已被安全预检拦截，不可存为常用宏';
+  } else if (blockedPhase) {
+    reason = '代码未正常完成执行，不可存为常用宏';
   } else if (execution.readback?.otherWorkbooksAffected) {
     reason = '检测到修改了非目标工作簿，存在越权风险，不可存为常用宏';
   } else if (execution.verificationStatus === 'failed') {

@@ -435,9 +435,9 @@ namespace LeeExcel
             int dataStartRow = p.dataStartRow > 0 ? p.dataStartRow : (p.hasHeaders ? 2 : 1);
             int dataEndRow = p.dataEndRow > 0 ? p.dataEndRow : totalRows;
 
-            if (dataStartRow > totalRows || dataStartRow > dataEndRow)
+            if (dataStartRow > totalRows || dataEndRow > totalRows || dataStartRow > dataEndRow)
             {
-                res.error = string.Format("数据起始行 ({0}) 非法，区域总行数为 {1}。", dataStartRow, totalRows);
+                res.error = string.Format("数据行范围 ({0}..{1}) 非法，区域总行数为 {2}。", dataStartRow, dataEndRow, totalRows);
                 return res;
             }
 
@@ -644,19 +644,32 @@ namespace LeeExcel
 
             // 10. 执行图表创建 / 替换
             res.failureStage = "execution";
-            string chartId = string.Equals(p.action, "replace_existing", StringComparison.OrdinalIgnoreCase)
-                ? p.targetChartId.Trim()
+            string rawChartId = string.Equals(p.action, "replace_existing", StringComparison.OrdinalIgnoreCase)
+                ? (p.targetChartId ?? "").Trim()
                 : Guid.NewGuid().ToString("N").Substring(0, 8);
+            if (rawChartId.StartsWith(ChartNamePrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                rawChartId = rawChartId.Substring(ChartNamePrefix.Length);
+            }
+            string chartId = string.IsNullOrEmpty(rawChartId) ? Guid.NewGuid().ToString("N").Substring(0, 8) : rawChartId;
             string newChartName = ChartNamePrefix + chartId;
 
             dynamic newChartObj = null;
             dynamic catRange = null;
             try
             {
+                bool isProtected = false;
+                try { isProtected = (bool)wsTarget.ProtectContents; } catch { }
+                if (isProtected)
+                {
+                    res.error = string.Format("目标工作表【{0}】处于受保护状态，无法创建或替换图表。", (string)wsTarget.Name);
+                    return res;
+                }
+
                 // 若为替换，先安全删除旧对象
                 if (oldChartObj != null)
                 {
-                    try { oldChartObj.Delete(); } catch { }
+                    oldChartObj.Delete();
                     oldChartObj = null;
                 }
 
@@ -664,10 +677,17 @@ namespace LeeExcel
                 newChartObj = chartObjects.Add(targetLeft, targetTop, targetWidth, targetHeight);
                 newChartObj.Name = newChartName;
 
-                // 写入身份签名元数据至 AlternativeText
-                string metaJson = string.Format(
-                    "{{\"generator\":\"ExcelMindAI\",\"tool\":\"quick_chart\",\"chartId\":\"{0}\",\"chartType\":\"{1}\",\"title\":\"{2}\",\"createdAt\":\"{3}\"}}",
-                    chartId, normalizedChartType, (p.title ?? "").Replace("\"", "\\\""), DateTime.Now.ToString("o"));
+                // 写入身份签名元数据至 AlternativeText（使用 SimpleJson 安全转义）
+                var metaDict = new Dictionary<string, object>
+                {
+                    { "generator", "ExcelMindAI" },
+                    { "tool", "quick_chart" },
+                    { "chartId", chartId },
+                    { "chartType", normalizedChartType },
+                    { "title", p.title ?? "" },
+                    { "createdAt", DateTime.Now.ToString("o") }
+                };
+                string metaJson = SimpleJson.Serialize(metaDict);
                 try { newChartObj.ShapeRange.AlternativeText = metaJson; } catch { }
 
                 dynamic chart = newChartObj.Chart;

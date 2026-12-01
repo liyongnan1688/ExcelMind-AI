@@ -373,10 +373,38 @@ export function extractVbaCode(content: string, finishReason?: string): Extracte
 export function checkVbaScopeRisk(code: string): ScopeRiskResult {
   if (!code) return { hasRisk: false };
 
+  // 先剥离 VBA 注释与字符串字面量，防止注释提示或字符串内容触发误拦截
+  const sanitizedCode = code
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => {
+      const trimmed = line.trimStart();
+      if (trimmed.startsWith("'") || /^rem(?:\s|$)/i.test(trimmed)) return '';
+      let out = '';
+      let inStr = false;
+      for (let i = 0; i < line.length; i++) {
+        const c = line[i];
+        if (c === '"') {
+          if (inStr && i + 1 < line.length && line[i + 1] === '"') {
+            i++;
+            out += ' ';
+            continue;
+          }
+          inStr = !inStr;
+          out += ' ';
+          continue;
+        }
+        if (!inStr && c === "'") break;
+        out += inStr ? ' ' : c;
+      }
+      return out;
+    })
+    .join('\n');
+
   // 1. 全表单元格边框、背景色或条件格式
   const allCellsFormatRegex =
     /(?:(?:ws|ActiveSheet|Worksheets\([^)]+\)|targetWb\.ActiveSheet)\s*\.\s*Cells|(?<!\.)\bCells)\s*\.\s*(?:Borders|Interior|FormatConditions)\b/i;
-  const match1 = code.match(allCellsFormatRegex);
+  const match1 = sanitizedCode.match(allCellsFormatRegex);
   if (match1) {
     return {
       hasRisk: true,
@@ -389,7 +417,7 @@ export function checkVbaScopeRisk(code: string): ScopeRiskResult {
   // 2. 全表单元格清空格式或删除
   const allCellsClearRegex =
     /(?:(?:ws|ActiveSheet|Worksheets\([^)]+\)|targetWb\.ActiveSheet)\s*\.\s*Cells|(?<!\.)\bCells)\s*\.\s*(?:ClearFormats|Delete)\b/i;
-  const match2 = code.match(allCellsClearRegex);
+  const match2 = sanitizedCode.match(allCellsClearRegex);
   if (match2) {
     return {
       hasRisk: true,
@@ -399,10 +427,10 @@ export function checkVbaScopeRisk(code: string): ScopeRiskResult {
     };
   }
 
-  // 3. 整列/整行批量格式化（整列含104万行，批量设置边框极易引发性能灾难）
+  // 3. 整列/整行批量格式化（仅匹配无前缀整行/整列或直接挂在 Worksheet 上的 Columns/Rows，放行 CurrentRegion.Rows(1) / Range(...).Rows(1) / UsedRange.Rows(1) 等局部受限区域）
   const allColumnsFormatRegex =
-    /(?:(?:ws|ActiveSheet|Worksheets\([^)]+\))\s*\.\s*)?(?:Columns(?:\([^)]+\))?|Rows(?:\([^)]+\))?)\s*\.\s*(?:Borders|Interior|FormatConditions)\b/i;
-  const match3 = code.match(allColumnsFormatRegex);
+    /(?:(?:ws|ActiveSheet|Worksheets\([^)]+\)|Sheets\([^)]+\)|targetWb\.ActiveSheet)\s*\.\s*|(?<!\.)\b)(?:Columns(?:\([^)]+\))?|Rows(?:\([^)]+\))?)\s*\.\s*(?:Borders|Interior|FormatConditions)\b/i;
+  const match3 = sanitizedCode.match(allColumnsFormatRegex);
   if (match3) {
     return {
       hasRisk: true,
@@ -734,11 +762,16 @@ export async function callLlmStream(
     userContent = `${userContent}\n\n---\n${selectionSnapshot.formattedText}`;
   }
 
+  const sanitizedHistory = actualHistory.map((m) => ({
+    role: m.role,
+    content: m.content,
+  }));
+
   const payload: Record<string, any> = {
     model: config.model,
     messages: [
       { role: 'system', content: systemPrompt },
-      ...actualHistory,
+      ...sanitizedHistory,
       { role: 'user', content: userContent },
     ],
     stream: true,
@@ -905,10 +938,10 @@ export async function callLlmStream(
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith(':')) continue;
-        if (trimmed === 'data: [DONE]') continue;
 
-        if (trimmed.startsWith('data: ')) {
-          const jsonStr = trimmed.slice(6);
+        if (trimmed.startsWith('data:')) {
+          const jsonStr = trimmed.slice(5).trim();
+          if (!jsonStr || jsonStr === '[DONE]') continue;
           try {
             const data = JSON.parse(jsonStr);
             const delta = data.choices?.[0]?.delta?.content || '';
@@ -936,30 +969,35 @@ export async function callLlmStream(
       }
     }
 
-    // 处理流结束后缓冲区中可能残留的最后一行 SSE 数据
+    // 刷新 TextDecoder 内部多字节 UTF-8 残留缓冲区，并处理最后一行 SSE 数据
+    buffer += decoder.decode();
     if (buffer.trim()) {
-      const lastLine = buffer.trim();
-      if (lastLine.startsWith('data: ') && lastLine !== 'data: [DONE]') {
-        try {
-          const data = JSON.parse(lastLine.slice(6));
-          const delta = data.choices?.[0]?.delta?.content || '';
-          const reasoningDelta =
-            data.choices?.[0]?.delta?.reasoning_content ||
-            data.choices?.[0]?.delta?.thinking ||
-            '';
-          const fr = data.choices?.[0]?.finish_reason;
-          if (fr) finishReason = fr;
-          if (reasoningDelta) {
-            reasoningText += reasoningDelta;
-            if (!fullText) {
-              onChunk(`> 🧠 思考规划中（${reasoningText.length} 字符）...\n\n`);
+      for (const remLine of buffer.split('\n')) {
+        const lastLine = remLine.trim();
+        if (lastLine.startsWith('data:')) {
+          const jsonStr = lastLine.slice(5).trim();
+          if (!jsonStr || jsonStr === '[DONE]') continue;
+          try {
+            const data = JSON.parse(jsonStr);
+            const delta = data.choices?.[0]?.delta?.content || '';
+            const reasoningDelta =
+              data.choices?.[0]?.delta?.reasoning_content ||
+              data.choices?.[0]?.delta?.thinking ||
+              '';
+            const fr = data.choices?.[0]?.finish_reason;
+            if (fr) finishReason = fr;
+            if (reasoningDelta) {
+              reasoningText += reasoningDelta;
+              if (!fullText) {
+                onChunk(`> 🧠 思考规划中（${reasoningText.length} 字符）...\n\n`);
+              }
             }
-          }
-          if (delta) {
-            fullText += delta;
-            onChunk(fullText);
-          }
-        } catch {}
+            if (delta) {
+              fullText += delta;
+              onChunk(fullText);
+            }
+          } catch {}
+        }
       }
     }
   } catch (streamErr: any) {
@@ -969,6 +1007,10 @@ export async function callLlmStream(
     throw streamErr;
   } finally {
     if (chunkTimer) clearTimeout(chunkTimer);
+    try {
+      reader.cancel().catch(() => {});
+      reader.releaseLock();
+    } catch {}
   }
 
   return { fullText, finishReason, reasoningText, audit: apiAudit };

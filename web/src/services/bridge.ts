@@ -441,6 +441,7 @@ export interface VbaExecutionData {
 export interface BridgeResponse<T = any> {
   ok: boolean;
   action: string;
+  rpcId?: string;
   requestId?: string;
   message?: string;
   metaSaveError?: string;
@@ -540,10 +541,13 @@ class NativeBridgeClient {
             });
           }
 
-          // 1. 优先按唯一 requestId 寻址并立即清理
-          if (raw.requestId && this.handlers.has(raw.requestId)) {
-            const handler = this.handlers.get(raw.requestId);
-            this.handlers.delete(raw.requestId);
+          // 1. 优先按传输层唯一 rpcId 寻址，其次按 requestId 寻址并立即清理
+          const responseKey =
+            (raw.rpcId && this.handlers.has(raw.rpcId) ? raw.rpcId : null) ||
+            (raw.requestId && this.handlers.has(raw.requestId) ? raw.requestId : null);
+          if (responseKey) {
+            const handler = this.handlers.get(responseKey);
+            this.handlers.delete(responseKey);
             handler?.(raw);
             return;
           }
@@ -592,25 +596,43 @@ class NativeBridgeClient {
       return this.mockResponse<T>(action, payload);
     }
 
-    const requestId = `req_${Date.now()}_${++this.requestCounter}_${Math.random().toString(36).substring(2, 7)}`;
+    const rpcId = `req_${Date.now()}_${++this.requestCounter}_${Math.random().toString(36).substring(2, 7)}`;
+    const businessRequestId =
+      typeof payload.requestId === 'string' && payload.requestId.trim().length > 0
+        ? payload.requestId
+        : rpcId;
 
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
-        this.handlers.delete(requestId);
+        this.handlers.delete(rpcId);
         resolve({
           ok: false,
           action,
-          requestId,
+          rpcId,
+          requestId: businessRequestId,
           error: `宿主响应超时（${timeoutMs / 1000}秒未收到响应），请检查 Excel 进程状态后重试。`,
         } as BridgeResponse<T>);
       }, timeoutMs);
 
-      const msg = JSON.stringify({ action, requestId, ...payload });
-      this.handlers.set(requestId, (res) => {
+      this.handlers.set(rpcId, (res) => {
         clearTimeout(timer);
         resolve(res);
       });
-      (window as any).chrome.webview.postMessage(msg);
+
+      try {
+        const msg = JSON.stringify({ ...payload, action, requestId: businessRequestId, rpcId });
+        (window as any).chrome.webview.postMessage(msg);
+      } catch (err: any) {
+        clearTimeout(timer);
+        this.handlers.delete(rpcId);
+        resolve({
+          ok: false,
+          action,
+          rpcId,
+          requestId: businessRequestId,
+          error: `发送宿主消息失败: ${err?.message || String(err)}`,
+        } as BridgeResponse<T>);
+      }
     });
   }
 
@@ -1108,11 +1130,17 @@ class NativeBridgeClient {
     targetWorkbookName?: string;
     targetWorkbookFullName?: string;
   }): Promise<{ ok: boolean; sheets: string[]; activeSheet?: string; error?: string }> {
-    const res = await this.send<{ sheets: string[]; activeSheet?: string }>('get_target_sheets', {
+    const res = await this.send<any>('get_target_sheets', {
       targetWorkbookName: params.targetWorkbookName || '',
       targetWorkbookFullName: params.targetWorkbookFullName || '',
     });
     if (res.ok && res.data) {
+      if (Array.isArray(res.data)) {
+        const sheets = res.data
+          .map((item: any) => (typeof item === 'string' ? item : item?.name))
+          .filter((name: any): name is string => typeof name === 'string' && name.length > 0);
+        return { ok: true, sheets };
+      }
       return { ok: true, sheets: res.data.sheets || [], activeSheet: res.data.activeSheet };
     }
     return { ok: false, sheets: [], error: res.error || '获取工作表列表失败' };

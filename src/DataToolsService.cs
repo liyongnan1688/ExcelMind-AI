@@ -43,16 +43,21 @@ namespace LeeExcel
             return false;
         }
 
+        private static readonly HashSet<string> KnownExcelErrorLiterals = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A",
+            "#GETTING_DATA", "#SPILL!", "#CALC!", "#FIELD!", "#CONNECT!", "#BLOCKED!", "#UNKNOWN!"
+        };
+
         public bool HasError()
         {
             foreach (var v in _values)
             {
                 if (v == null) continue;
                 // Excel COM 错误类型通常在 Value2 中表现为负数 HRESULT (如 -2146826281)
-                // 或 string 开头为 "#" (如 "#DIV/0!", "#N/A", "#VALUE!", "#REF!")
-                if (v is int && (int)v < 0) return true;
+                if (v is int && (int)v <= -2146826200 && (int)v >= -2146826300) return true;
                 string s = v as string;
-                if (s != null && s.StartsWith("#") && s.Length > 2) return true;
+                if (s != null && KnownExcelErrorLiterals.Contains(s.Trim())) return true;
             }
             return false;
         }
@@ -158,6 +163,7 @@ namespace LeeExcel
         public int duplicateGroupCount { get; set; }
         public int excludedCount { get; set; }
         public string excludedReason { get; set; }
+        public string dataFingerprint { get; set; }
 
         public long analysisElapsedMs { get; set; }
 
@@ -793,9 +799,104 @@ namespace LeeExcel
                 return res;
             }
 
+            // 计算真实内容 SHA-256 数据指纹（供 ExecuteDedup 核验分析后源数据未被篡改）
+            try
+            {
+                res.dataFingerprint = ComputeMatrixFingerprint(matrix, res.selectedRowCount, res.selectedColumnCount);
+            }
+            catch
+            {
+                res.dataFingerprint = string.Format("{0}|{1}|{2}|{3}", res.dataRowCount, res.uniqueCount, res.duplicateCount, res.excludedCount);
+            }
+
             sw.Stop();
             res.analysisElapsedMs = sw.ElapsedMilliseconds;
             return res;
+        }
+
+        private static string ComputeMatrixFingerprint(object[,] matrix, int rows, int cols)
+        {
+            var sb = new StringBuilder();
+            sb.Append(rows).Append('x').Append(cols).Append('|');
+            int rLow = matrix.GetLowerBound(0);
+            int cLow = matrix.GetLowerBound(1);
+            int rMax = Math.Min(rows, matrix.GetLength(0));
+            int cMax = Math.Min(cols, matrix.GetLength(1));
+            for (int r = 0; r < rMax; r++)
+            {
+                for (int c = 0; c < cMax; c++)
+                {
+                    object v = matrix[rLow + r, cLow + c];
+                    if (v != null)
+                    {
+                        sb.Append(v.GetType().Name).Append(':').Append(Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture));
+                    }
+                    sb.Append('\u001F');
+                }
+                sb.Append('\u001E');
+            }
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString()));
+                var hex = new StringBuilder(hash.Length * 2);
+                foreach (byte b in hash) hex.Append(b.ToString("x2"));
+                return hex.ToString();
+            }
+        }
+
+        private static string BuildSafeUniqueSheetName(dynamic targetWb, string rawBaseName, string suffix)
+        {
+            string cleanBase = rawBaseName ?? "Sheet";
+            char[] invalidChars = new char[] { '\\', '/', '?', '*', '[', ']', ':' };
+            foreach (char ch in invalidChars) cleanBase = cleanBase.Replace(ch.ToString(), "_");
+            cleanBase = cleanBase.Trim().Trim('\'');
+            if (string.IsNullOrEmpty(cleanBase)) cleanBase = "Sheet";
+
+            string safeSuffix = suffix ?? "";
+            int maxBaseLen = Math.Max(1, 31 - safeSuffix.Length);
+            if (cleanBase.Length > maxBaseLen) cleanBase = cleanBase.Substring(0, maxBaseLen);
+
+            var existingNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (dynamic sh in targetWb.Worksheets)
+            {
+                try { existingNames.Add((string)sh.Name); } catch { }
+            }
+
+            string candidate = cleanBase + safeSuffix;
+            int counter = 1;
+            while (existingNames.Contains(candidate))
+            {
+                string numSuffix = safeSuffix + "_" + counter;
+                int baseCap = Math.Max(1, 31 - numSuffix.Length);
+                string trimmedBase = cleanBase.Length > baseCap ? cleanBase.Substring(0, baseCap) : cleanBase;
+                candidate = trimmedBase + numSuffix;
+                counter++;
+            }
+            return candidate;
+        }
+
+        private static dynamic FindAlreadyOpenWorkbookByPath(dynamic app, string filePath)
+        {
+            if (app == null || string.IsNullOrWhiteSpace(filePath)) return null;
+            try
+            {
+                string normalizedTarget = Path.GetFullPath(filePath);
+                foreach (dynamic openWb in app.Workbooks)
+                {
+                    try
+                    {
+                        string fullName = (string)openWb.FullName;
+                        if (!string.IsNullOrEmpty(fullName) &&
+                            string.Equals(Path.GetFullPath(fullName), normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return openWb;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return null;
         }
 
         /// <summary>
@@ -824,8 +925,8 @@ namespace LeeExcel
                 return execRes;
             }
 
-            // 1. 先执行只读分析
-            var analysis = AnalyzeDedup(targetWb, sheetName, rangeAddress, hasHeader, keyColumnIndices);
+            // 1. 先执行只读分析（显式声明类型避免 dynamic 绕过编译检查）
+            DedupAnalysisResult analysis = AnalyzeDedup(targetWb, sheetName, rangeAddress, hasHeader, keyColumnIndices);
             if (!analysis.ok)
             {
                 execRes.error = "去重前置分析失败：" + analysis.error;
@@ -922,71 +1023,68 @@ namespace LeeExcel
                 }
                 else if (execRes.mode == "export_unique")
                 {
-                    // 输出模式：创建唯一命名的新工作表，不覆盖已有工作表，批量写出纯静态数据
-                    string baseNewSheetName = analysis.targetSheetName + "_唯一数据";
-                    string finalSheetName = baseNewSheetName;
-                    int nameCounter = 1;
-
-                    var existingNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (dynamic sh in targetWb.Worksheets)
-                    {
-                        try { existingNames.Add((string)sh.Name); } catch { }
-                    }
-
-                    while (existingNames.Contains(finalSheetName))
-                    {
-                        finalSheetName = baseNewSheetName + "_" + nameCounter;
-                        nameCounter++;
-                    }
-
-                    dynamic newSheet = targetWb.Worksheets.Add(Type.Missing, sheet);
-                    newSheet.Name = finalSheetName;
-
-                    // 准备输出二维矩阵 (表头行 + 唯一行)，采用标准的 0-based 数组填充供 COM 批量写回
+                    // 先校验是否有可输出行，避免零唯一行时创建孤儿空表并触发 Cells[0, colCount] 越界
                     int outRowCount = (hasHeader ? 1 : 0) + analysis.uniqueCount;
                     int colCount = analysis.selectedColumnCount;
+                    if (outRowCount <= 0 || colCount <= 0)
+                    {
+                        execRes.ok = false;
+                        execRes.error = "当前选区不存在可导出的唯一数据行，未创建新工作表。";
+                        return execRes;
+                    }
+
+                    // 兼容单单元格 Range.Value2 返回标量的情况
+                    object[,] srcMatrix = Get2DMatrix(srcRange.Value2, analysis.selectedRowCount, colCount);
+
+                    // 准备输出二维矩阵 (表头行 + 唯一行)，统一使用 FormatValueForExcelOutput 防止公式注入与长数字精度丢失
                     object[,] outMatrix = new object[outRowCount, colCount];
 
-                    object[,] srcMatrix = (object[,])srcRange.Value2;
-
-                    // 填充表头
                     int outRowIdx = 0;
                     if (hasHeader)
                     {
                         for (int c = 1; c <= colCount; c++)
                         {
-                            outMatrix[outRowIdx, c - 1] = srcMatrix[1, c];
+                            outMatrix[outRowIdx, c - 1] = FormatValueForExcelOutput(srcMatrix[1, c]);
                         }
                         outRowIdx++;
                     }
 
-                    // 填充唯一数据行
                     int srcHeaderOffset = hasHeader ? 1 : 0;
                     foreach (int uIdx in analysis.uniqueDataRowIndices)
                     {
                         int srcRow = srcHeaderOffset + uIdx;
                         for (int c = 1; c <= colCount; c++)
                         {
-                            object val = srcMatrix[srcRow, c];
-                            if (val is string)
-                            {
-                                string sVal = (string)val;
-                                if (sVal.Length > 1 && sVal.StartsWith("0") && char.IsDigit(sVal[1]))
-                                {
-                                    val = "'" + sVal;
-                                }
-                            }
-                            outMatrix[outRowIdx, c - 1] = val;
+                            outMatrix[outRowIdx, c - 1] = FormatValueForExcelOutput(srcMatrix[srcRow, c]);
                         }
                         outRowIdx++;
                     }
 
-                    // 单次批量写入新表 A1 区域 (输出纯静态值，绝不转移旧公式破坏语义)
-                    dynamic destRange = newSheet.Range[newSheet.Cells[1, 1], newSheet.Cells[outRowCount, colCount]];
-                    destRange.Value2 = outMatrix;
+                    // 创建不超过 31 字符的安全唯一工作表名，并在写入异常时自动清理空表
+                    string finalSheetName = BuildSafeUniqueSheetName(targetWb, analysis.targetSheetName, "_唯一数据");
+                    dynamic newSheet = targetWb.Worksheets.Add(Type.Missing, sheet);
+                    try
+                    {
+                        newSheet.Name = finalSheetName;
 
-                    // 保持列宽美观
-                    try { destRange.Columns.AutoFit(); } catch { }
+                        // 单次批量写入新表 A1 区域 (输出纯静态值，绝不转移旧公式破坏语义)
+                        dynamic destRange = newSheet.Range[newSheet.Cells[1, 1], newSheet.Cells[outRowCount, colCount]];
+                        destRange.Value2 = outMatrix;
+
+                        try { destRange.Columns.AutoFit(); } catch { }
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            bool prevAlerts = (bool)app.DisplayAlerts;
+                            app.DisplayAlerts = false;
+                            newSheet.Delete();
+                            app.DisplayAlerts = prevAlerts;
+                        }
+                        catch { }
+                        throw;
+                    }
 
                     writeSw.Stop();
                     totalSw.Stop();
@@ -2128,6 +2226,7 @@ namespace LeeExcel
                 hashes.Append(fileHash).Append(";");
 
                 dynamic wb = null;
+                bool wasAlreadyOpen = false;
                 var priorAppState = CaptureExcelGlobalState(app);
                 try
                 {
@@ -2135,7 +2234,15 @@ namespace LeeExcel
                     app.EnableEvents = false;
                     app.DisplayAlerts = false;
 
-                    wb = app.Workbooks.Open(sDef.filePath, ReadOnly: true, UpdateLinks: 0);
+                    wb = FindAlreadyOpenWorkbookByPath(app, sDef.filePath);
+                    if (wb != null)
+                    {
+                        wasAlreadyOpen = true;
+                    }
+                    else
+                    {
+                        wb = app.Workbooks.Open(sDef.filePath, ReadOnly: true, UpdateLinks: 0);
+                    }
 
                     dynamic ws = null;
                     if (!string.IsNullOrEmpty(sDef.sheetName))
@@ -2165,9 +2272,18 @@ namespace LeeExcel
                     dynamic rng = null;
                     if (!string.IsNullOrEmpty(sDef.rangeAddress))
                     {
-                        try { rng = ws.Range[sDef.rangeAddress]; } catch { }
+                        try
+                        {
+                            rng = ws.Range[sDef.rangeAddress];
+                        }
+                        catch (Exception rngEx)
+                        {
+                            res.error = string.Format("来源文件【{0}】指定区域【{1}】无效：{2}", sDef.displayIdentifier, sDef.rangeAddress, rngEx.Message);
+                            res.failureStage = "invalid_range";
+                            return res;
+                        }
                     }
-                    if (rng == null)
+                    else
                     {
                         rng = ws.UsedRange;
                         sDef.rangeAddress = (string)rng.Address;
@@ -2186,33 +2302,50 @@ namespace LeeExcel
 
                     object[,] rawMatrix = Get2DMatrix(rng.Value2, totalRows, totalCols);
 
-                    // 表头解析与严谨性校验（区分大小写、不自动去空格、空表头阻断、重复表头阻断）
-                    int headerRow = sDef.headerRowIndex > 0 ? sDef.headerRowIndex : 1;
+                    // 表头解析与严谨性校验（支持 hasHeader=false，校验 headerRowIndex 不越界）
+                    int headerRow = sDef.hasHeader ? (sDef.headerRowIndex > 0 ? sDef.headerRowIndex : 1) : 0;
+                    if (sDef.hasHeader && (headerRow < 1 || headerRow > totalRows))
+                    {
+                        res.error = string.Format("来源文件【{0}】表头行号 ({1}) 超出选区总行数 ({2})。", sDef.displayIdentifier, headerRow, totalRows);
+                        res.failureStage = "invalid_header_row";
+                        return res;
+                    }
+
                     List<string> headers = new List<string>();
                     var seenHeaders = new HashSet<string>(StringComparer.Ordinal);
 
-                    for (int c = 1; c <= totalCols; c++)
+                    if (sDef.hasHeader)
                     {
-                        object hObj = rawMatrix[headerRow, c];
-                        if (hObj == null || string.IsNullOrWhiteSpace(hObj.ToString()))
+                        for (int c = 1; c <= totalCols; c++)
                         {
-                            res.error = string.Format("来源文件【{0}】第 {1} 列表头为空，已阻断。所有表头必须包含明确列名。", sDef.displayIdentifier, c);
-                            res.failureStage = "empty_header";
-                            return res;
+                            object hObj = rawMatrix[headerRow, c];
+                            if (hObj == null || string.IsNullOrWhiteSpace(hObj.ToString()))
+                            {
+                                res.error = string.Format("来源文件【{0}】第 {1} 列表头为空，已阻断。所有表头必须包含明确列名。", sDef.displayIdentifier, c);
+                                res.failureStage = "empty_header";
+                                return res;
+                            }
+                            string hStr = hObj.ToString(); // 原文严格保留
+                            if (seenHeaders.Contains(hStr))
+                            {
+                                res.error = string.Format("来源文件【{0}】包含重复表头【{1}】，已阻断。单文件内列名必须唯一。", sDef.displayIdentifier, hStr);
+                                res.failureStage = "duplicate_header";
+                                return res;
+                            }
+                            seenHeaders.Add(hStr);
+                            headers.Add(hStr);
                         }
-                        string hStr = hObj.ToString(); // 原文严格保留
-                        if (seenHeaders.Contains(hStr))
+                    }
+                    else
+                    {
+                        for (int c = 1; c <= totalCols; c++)
                         {
-                            res.error = string.Format("来源文件【{0}】包含重复表头【{1}】，已阻断。单文件内列名必须唯一。", sDef.displayIdentifier, hStr);
-                            res.failureStage = "duplicate_header";
-                            return res;
+                            headers.Add("列" + c);
                         }
-                        seenHeaders.Add(hStr);
-                        headers.Add(hStr);
                     }
 
-                    // 统计空白行与纳入数据行（表头行绝不计入数据行）
-                    int startDataRow = headerRow + 1;
+                    // 统计空白行与纳入数据行（无表头时从第 1 行起；有表头时从 headerRow + 1 行起）
+                    int startDataRow = sDef.hasHeader ? (headerRow + 1) : 1;
                     int blankRows = 0;
                     int includedRows = 0;
 
@@ -2251,8 +2384,8 @@ namespace LeeExcel
                 }
                 finally
                 {
-                    // 先关闭来源工作簿，再恢复全局事件/安全状态，避免恢复事件后触发关闭动作。
-                    if (wb != null)
+                    // 仅关闭本次临时新打开的来源工作簿；若原本已在用户 Excel 中打开则严禁关闭以免丢失未保存编辑！
+                    if (wb != null && !wasAlreadyOpen)
                     {
                         try
                         {
@@ -2529,6 +2662,7 @@ namespace LeeExcel
             {
                 var prof = analysis.sources[f];
                 dynamic wb = null;
+                bool wasAlreadyOpen = false;
                 var priorAppState = CaptureExcelGlobalState(app);
                 try
                 {
@@ -2536,7 +2670,15 @@ namespace LeeExcel
                     app.EnableEvents = false;
                     app.DisplayAlerts = false;
 
-                    wb = app.Workbooks.Open(prof.filePath, ReadOnly: true, UpdateLinks: 0);
+                    wb = FindAlreadyOpenWorkbookByPath(app, prof.filePath);
+                    if (wb != null)
+                    {
+                        wasAlreadyOpen = true;
+                    }
+                    else
+                    {
+                        wb = app.Workbooks.Open(prof.filePath, ReadOnly: true, UpdateLinks: 0);
+                    }
                     dynamic ws = null;
                     foreach (dynamic sheet in wb.Worksheets)
                     {
@@ -2564,7 +2706,7 @@ namespace LeeExcel
                         targetToRawCol[targetCol] = c;
                     }
 
-                    int startDataRow = prof.headerRow + 1;
+                    int startDataRow = prof.headerRow > 0 ? (prof.headerRow + 1) : 1;
                     for (int r = startDataRow; r <= prof.totalRows; r++)
                     {
                         // 判定是否全空白行
@@ -2608,8 +2750,8 @@ namespace LeeExcel
                 }
                 finally
                 {
-                    // 先关闭来源工作簿，再恢复全局事件/安全状态，避免恢复事件后触发关闭动作。
-                    if (wb != null)
+                    // 仅关闭本次临时新打开的来源工作簿；原本已在用户 Excel 打开的绝不关闭！
+                    if (wb != null && !wasAlreadyOpen)
                     {
                         try
                         {
@@ -2643,17 +2785,21 @@ namespace LeeExcel
                 // 保存为独立新工作簿
                 saveStep = "saveas";
                 wbOut.SaveAs(resolvedOutPath);
-                saveStep = "close";
-                try { wbOut.Close(false); } catch { }
-                saveStep = "release";
-                try { Marshal.ReleaseComObject(wbOut); } catch { }
-                wbOut = null;
             }
             catch (Exception exSave)
             {
                 execRes.error = string.Format("汇总结果文件保存失败[{0}]：{1}", saveStep, exSave.Message);
                 execRes.failureStage = "save_failure";
                 return execRes;
+            }
+            finally
+            {
+                if (wbOut != null)
+                {
+                    try { wbOut.Close(false); } catch { }
+                    try { Marshal.ReleaseComObject(wbOut); } catch { }
+                    wbOut = null;
+                }
             }
 
             // 9. 重新只读打开并核验输出结果（真实 Value2 与行数核对）
@@ -2669,6 +2815,13 @@ namespace LeeExcel
                 if (readRows == totalMatrixRows && readCols == totalMatrixCols)
                 {
                     execRes.verifiedReadback = true;
+                }
+                else
+                {
+                    execRes.ok = false;
+                    execRes.failureStage = "readback_dimension_mismatch";
+                    execRes.error = string.Format("输出文件读回核验尺寸不一致：预期 {0}x{1}，实际 {2}x{3}。", totalMatrixRows, totalMatrixCols, readRows, readCols);
+                    return execRes;
                 }
             }
             catch (Exception exVerify)

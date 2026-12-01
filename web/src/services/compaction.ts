@@ -333,7 +333,18 @@ export function compactHistory(
   }
 
   // 确定切分边界：保留最后 maxTailMessages 条作为活跃尾部
-  const splitIndex = Math.max(0, history.length - maxTailMessages);
+  let splitIndex = Math.max(0, history.length - maxTailMessages);
+
+  // 短历史但总字符数超过容量阈值（如 1~2 条超大消息）：对全部历史执行摘要压缩，避免重试发送完全相同的超长请求
+  if (splitIndex === 0 && totalChars > triggerCharThreshold && history.length > 0) {
+    splitIndex = history.length;
+  }
+
+  // 防止压缩锚点 [user, assistant] 后紧跟 assistant 角色造成连续同角色被严格 API 拒收
+  if (splitIndex > 0 && splitIndex < history.length && history[splitIndex]?.role === 'assistant') {
+    splitIndex++;
+  }
+
   const messagesToCompact = history.slice(0, splitIndex);
   const tailMessages = history.slice(splitIndex);
 

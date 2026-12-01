@@ -93,7 +93,7 @@ namespace LeeExcel
         );
 
         private static readonly Regex CellRefRegex = new Regex(
-            @"(?:(?<sheet>'[^']+'|[a-zA-Z0-9_\u4e00-\u9fa5]+)\s*!\s*)?\$?(?<col>[a-zA-Z]{1,3})\$?(?<row>[0-9]{1,7})(?::\$?(?<col2>[a-zA-Z]{1,3})\$?(?<row2>[0-9]{1,7}))?",
+            @"(?<![A-Za-z0-9_])(?:(?<sheet>'[^']+'|[a-zA-Z0-9_\u4e00-\u9fa5]+)\s*!\s*)?\$?(?<col>[a-zA-Z]{1,3})\$?(?<row>[0-9]{1,7})(?::\$?(?<col2>[a-zA-Z]{1,3})\$?(?<row2>[0-9]{1,7}))?(?!\s*\()(?![A-Za-z0-9_])",
             RegexOptions.Compiled
         );
 
@@ -120,6 +120,10 @@ namespace LeeExcel
             dynamic wb = NativeBridge.FindTargetWorkbook(app, targetFullName, targetName);
             if (wb == null)
             {
+                if (!string.IsNullOrWhiteSpace(targetFullName) || !string.IsNullOrWhiteSpace(targetName))
+                {
+                    throw new InvalidOperationException("未找到指定的目标工作簿，系统拒绝隐式回退到其他活动工作簿。");
+                }
                 wb = app.ActiveWorkbook;
             }
             if (wb == null)
@@ -218,7 +222,14 @@ namespace LeeExcel
             if (app == null) throw new InvalidOperationException("Excel Application 实例未就绪");
 
             dynamic wb = NativeBridge.FindTargetWorkbook(app, targetFullName, targetName);
-            if (wb == null) wb = app.ActiveWorkbook;
+            if (wb == null)
+            {
+                if (!string.IsNullOrWhiteSpace(targetFullName) || !string.IsNullOrWhiteSpace(targetName))
+                {
+                    throw new InvalidOperationException("未找到指定的目标工作簿，系统拒绝隐式回退到其他活动工作簿。");
+                }
+                wb = app.ActiveWorkbook;
+            }
             if (wb == null) throw new InvalidOperationException("未找到目标工作簿");
 
             dynamic ws = null;
@@ -290,14 +301,19 @@ namespace LeeExcel
             // 2. 向上追溯：获取直接前序引用 (Precedents)
             var precedentsMap = new Dictionary<string, CellDependencyNode>(StringComparer.OrdinalIgnoreCase);
 
-            // A. 原生 COM Precedents 遍历
+            const int MaxDependencyNodes = 200;
+
+            // A. 原生 COM DirectPrecedents / Precedents 遍历（受最大节点数保护，防整列引用卡死）
             try
             {
-                dynamic precedentsRange = cell.Precedents;
+                dynamic precedentsRange = null;
+                try { precedentsRange = cell.DirectPrecedents; } catch { precedentsRange = cell.Precedents; }
                 if (precedentsRange != null)
                 {
+                    int visited = 0;
                     foreach (dynamic precCell in precedentsRange)
                     {
+                        if (++visited > MaxDependencyNodes) break;
                         string addr = (string)precCell.Address(false, false);
                         string sName = (string)precCell.Worksheet.Name;
                         string key = string.Format("{0}!{1}", sName, addr);
@@ -314,10 +330,12 @@ namespace LeeExcel
                 // COM 在无引用或跨工作表引用时会抛出异常，降级为正则跨表探测
             }
 
-            // B. 跨工作表与正则补充探测
-            var refMatches = CellRefRegex.Matches(formula);
+            // B. 跨工作表与正则补充探测（先剥离双引号字符串字面量，防止 "Q1"/"B2B" 误判为单元格引用）
+            string formulaWithoutStrings = Regex.Replace(formula ?? "", @"""(?:""""|[^""])*""", "\"\"");
+            var refMatches = CellRefRegex.Matches(formulaWithoutStrings);
             foreach (Match rm in refMatches)
             {
+                if (precedentsMap.Count >= MaxDependencyNodes) break;
                 string refSheet = rm.Groups["sheet"].Value.Trim('\'', ' ');
                 if (string.IsNullOrEmpty(refSheet)) refSheet = actualSheetName;
                 string col = rm.Groups["col"].Value;
@@ -338,18 +356,45 @@ namespace LeeExcel
                             dynamic refRange = targetWs.Range[refAddr];
                             if (refRange != null)
                             {
-                                string refVal = refRange.Text != null ? refRange.Text.ToString() : "";
-                                var node = new CellDependencyNode
+                                long cellCount = 1;
+                                try { cellCount = Convert.ToInt64(refRange.CountLarge); }
+                                catch { try { cellCount = Convert.ToInt64(refRange.Count); } catch { } }
+
+                                if (cellCount > 1)
                                 {
-                                    sheetName = refSheet,
-                                    address = refAddr,
-                                    value = refVal,
-                                    formula = refRange.HasFormula ? (string)refRange.Formula : "",
-                                    isBlank = string.IsNullOrWhiteSpace(refVal)
-                                };
-                                node.errorType = DetectCellError(node.value, refRange.Value2);
-                                node.hasError = !string.IsNullOrEmpty(node.errorType);
-                                precedentsMap[fullKey] = node;
+                                    // 多单元格区域按摘要构建节点，避免强转 Range.Formula (object[,]) 或读 DBNull Text 抛异常
+                                    object hf = null;
+                                    try { hf = refRange.HasFormula; } catch { }
+                                    bool rangeHasFormula = (hf is DBNull) || (hf is bool && (bool)hf);
+                                    var node = new CellDependencyNode
+                                    {
+                                        sheetName = refSheet,
+                                        address = refAddr,
+                                        value = string.Format("[区域 {0} 格]", cellCount),
+                                        formula = rangeHasFormula ? "[区域含公式]" : "",
+                                        isBlank = false,
+                                        hasError = false
+                                    };
+                                    precedentsMap[fullKey] = node;
+                                }
+                                else
+                                {
+                                    string refVal = refRange.Text != null && !(refRange.Text is DBNull) ? refRange.Text.ToString() : "";
+                                    object hf = null;
+                                    try { hf = refRange.HasFormula; } catch { }
+                                    bool isF = (hf is bool && (bool)hf);
+                                    var node = new CellDependencyNode
+                                    {
+                                        sheetName = refSheet,
+                                        address = refAddr,
+                                        value = refVal,
+                                        formula = isF ? ((refRange.Formula ?? "").ToString()) : "",
+                                        isBlank = string.IsNullOrWhiteSpace(refVal)
+                                    };
+                                    node.errorType = DetectCellError(node.value, refRange.Value2);
+                                    node.hasError = !string.IsNullOrEmpty(node.errorType);
+                                    precedentsMap[fullKey] = node;
+                                }
                             }
                         }
                         catch { }
@@ -362,14 +407,17 @@ namespace LeeExcel
                 result.directPrecedents.Add(node);
             }
 
-            // 3. 向下追溯：获取直接从属引用 (Dependents)
+            // 3. 向下追溯：获取直接从属引用 (Dependents，受最大节点数保护)
             try
             {
-                dynamic dependentsRange = cell.Dependents;
+                dynamic dependentsRange = null;
+                try { dependentsRange = cell.DirectDependents; } catch { dependentsRange = cell.Dependents; }
                 if (dependentsRange != null)
                 {
+                    int visited = 0;
                     foreach (dynamic depCell in dependentsRange)
                     {
+                        if (++visited > MaxDependencyNodes) break;
                         string depAddr = (string)depCell.Address(false, false);
                         string depSheet = (string)depCell.Worksheet.Name;
                         string depKey = string.Format("{0}!{1}", depSheet, depAddr);
@@ -450,30 +498,40 @@ namespace LeeExcel
 
         private static string DetectCellError(string text, object value2)
         {
-            if (!string.IsNullOrEmpty(text) && text.StartsWith("#"))
-            {
-                if (text.Contains("#N/A")) return "#N/A (缺失值)";
-                if (text.Contains("#VALUE!")) return "#VALUE! (类型不匹配)";
-                if (text.Contains("#REF!")) return "#REF! (无效引用)";
-                if (text.Contains("#DIV/0!")) return "#DIV/0! (除以零)";
-                if (text.Contains("#NAME?")) return "#NAME? (未识别的函数或名称)";
-                if (text.Contains("#NUM!")) return "#NUM! (数值计算越界)";
-                if (text.Contains("#NULL!")) return "#NULL! (空交集错误)";
-                return text;
-            }
-
             if (value2 is int)
             {
                 int errInt = (int)value2;
                 switch (errInt)
                 {
-                    case -2146826288: return "#NULL!";
-                    case -2146826281: return "#DIV/0!";
-                    case -2146826273: return "#VALUE!";
-                    case -2146826265: return "#REF!";
-                    case -2146826259: return "#NAME?";
-                    case -2146826252: return "#NUM!";
-                    case -2146826246: return "#N/A";
+                    case -2146826288: return "#NULL! (空交集错误)";
+                    case -2146826281: return "#DIV/0! (除以零)";
+                    case -2146826273: return "#VALUE! (类型不匹配)";
+                    case -2146826265: return "#REF! (无效引用)";
+                    case -2146826259: return "#NAME? (未识别的函数或名称)";
+                    case -2146826252: return "#NUM! (数值计算越界)";
+                    case -2146826246: return "#N/A (缺失值)";
+                    case -2146826245: return "#GETTING_DATA";
+                }
+            }
+
+            if (!string.IsNullOrEmpty(text))
+            {
+                string t = text.Trim();
+                if (string.Equals(t, "#N/A", StringComparison.OrdinalIgnoreCase)) return "#N/A (缺失值)";
+                if (string.Equals(t, "#VALUE!", StringComparison.OrdinalIgnoreCase)) return "#VALUE! (类型不匹配)";
+                if (string.Equals(t, "#REF!", StringComparison.OrdinalIgnoreCase)) return "#REF! (无效引用)";
+                if (string.Equals(t, "#DIV/0!", StringComparison.OrdinalIgnoreCase)) return "#DIV/0! (除以零)";
+                if (string.Equals(t, "#NAME?", StringComparison.OrdinalIgnoreCase)) return "#NAME? (未识别的函数或名称)";
+                if (string.Equals(t, "#NUM!", StringComparison.OrdinalIgnoreCase)) return "#NUM! (数值计算越界)";
+                if (string.Equals(t, "#NULL!", StringComparison.OrdinalIgnoreCase)) return "#NULL! (空交集错误)";
+                if (string.Equals(t, "#SPILL!", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(t, "#CALC!", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(t, "#FIELD!", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(t, "#CONNECT!", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(t, "#BLOCKED!", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(t, "#UNKNOWN!", StringComparison.OrdinalIgnoreCase))
+                {
+                    return t;
                 }
             }
 

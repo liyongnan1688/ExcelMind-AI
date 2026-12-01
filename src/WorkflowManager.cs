@@ -389,15 +389,69 @@ namespace LeeExcel
             return list;
         }
 
+        private static bool IsSafeWorkflowId(string workflowId)
+        {
+            if (string.IsNullOrWhiteSpace(workflowId)) return false;
+            if (workflowId.Length > 128) return false;
+            for (int i = 0; i < workflowId.Length; i++)
+            {
+                char c = workflowId[i];
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        private static string ResolveSafeFilePath(string baseDir, string fileName)
+        {
+            string baseFull = Path.GetFullPath(baseDir);
+            if (!baseFull.EndsWith(Path.DirectorySeparatorChar.ToString()))
+            {
+                baseFull += Path.DirectorySeparatorChar;
+            }
+            string combined = Path.GetFullPath(Path.Combine(baseFull, fileName));
+            if (!combined.StartsWith(baseFull, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("检测到非法路径穿越，已安全阻断。");
+            }
+            return combined;
+        }
+
+        private static void WriteAllTextAtomic(string targetPath, string content)
+        {
+            string dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            string tempPath = targetPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(tempPath, content, Encoding.UTF8);
+                if (File.Exists(targetPath))
+                {
+                    File.Replace(tempPath, targetPath, null);
+                }
+                else
+                {
+                    File.Move(tempPath, targetPath);
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            }
+        }
+
         public static WorkflowDefinition GetWorkflow(string workflowId)
         {
-            if (string.IsNullOrEmpty(workflowId)) return null;
+            if (!IsSafeWorkflowId(workflowId)) return null;
             EnsureDirectories();
             lock (_fileLock)
             {
                 try
                 {
-                    string path = Path.Combine(WorkflowsDir, workflowId + ".json");
+                    string path = ResolveSafeFilePath(WorkflowsDir, workflowId + ".json");
                     if (!File.Exists(path)) return null;
                     string json = File.ReadAllText(path, Encoding.UTF8);
                     return SimpleJson.Deserialize<WorkflowDefinition>(json);
@@ -408,13 +462,13 @@ namespace LeeExcel
 
         public static List<WorkflowRunRecord> GetWorkflowRuns(string workflowId)
         {
-            if (string.IsNullOrEmpty(workflowId)) return new List<WorkflowRunRecord>();
+            if (!IsSafeWorkflowId(workflowId)) return new List<WorkflowRunRecord>();
             EnsureDirectories();
             lock (_fileLock)
             {
                 try
                 {
-                    string path = Path.Combine(RunsDir, workflowId + "_runs.json");
+                    string path = ResolveSafeFilePath(RunsDir, workflowId + "_runs.json");
                     if (!File.Exists(path)) return new List<WorkflowRunRecord>();
                     string json = File.ReadAllText(path, Encoding.UTF8);
                     return SimpleJson.DeserializeList<WorkflowRunRecord>(json) ?? new List<WorkflowRunRecord>();
@@ -441,22 +495,29 @@ namespace LeeExcel
                     def.definitionVersion = 1;
                     def.createdAt = DateTime.Now.ToString("o");
                 }
-                else if (checkVersionIncrement)
+                else
                 {
-                    string existingPath = Path.Combine(WorkflowsDir, def.workflowId + ".json");
-                    if (File.Exists(existingPath))
+                    if (!IsSafeWorkflowId(def.workflowId))
                     {
-                        try
+                        throw new InvalidOperationException("非法的 workflowId（仅允许字母、数字、下划线与连字符）。");
+                    }
+                    if (checkVersionIncrement)
+                    {
+                        string existingPath = ResolveSafeFilePath(WorkflowsDir, def.workflowId + ".json");
+                        if (File.Exists(existingPath))
                         {
-                            string oldJson = File.ReadAllText(existingPath, Encoding.UTF8);
-                            var oldDef = SimpleJson.Deserialize<WorkflowDefinition>(oldJson);
-                            if (oldDef != null)
+                            try
                             {
-                                def.definitionVersion = oldDef.definitionVersion + 1;
-                                def.createdAt = oldDef.createdAt ?? DateTime.Now.ToString("o");
+                                string oldJson = File.ReadAllText(existingPath, Encoding.UTF8);
+                                var oldDef = SimpleJson.Deserialize<WorkflowDefinition>(oldJson);
+                                if (oldDef != null)
+                                {
+                                    def.definitionVersion = oldDef.definitionVersion + 1;
+                                    def.createdAt = oldDef.createdAt ?? DateTime.Now.ToString("o");
+                                }
                             }
+                            catch { }
                         }
-                        catch { }
                     }
                 }
 
@@ -486,25 +547,25 @@ namespace LeeExcel
                     }
                 }
 
-                string path = Path.Combine(WorkflowsDir, def.workflowId + ".json");
+                string path = ResolveSafeFilePath(WorkflowsDir, def.workflowId + ".json");
                 string json = SimpleJson.Serialize(def);
-                File.WriteAllText(path, json, Encoding.UTF8);
+                WriteAllTextAtomic(path, json);
                 return def;
             }
         }
 
         public static bool DeleteWorkflow(string workflowId)
         {
-            if (string.IsNullOrEmpty(workflowId)) return false;
+            if (!IsSafeWorkflowId(workflowId)) return false;
             EnsureDirectories();
             lock (_fileLock)
             {
                 try
                 {
-                    string defPath = Path.Combine(WorkflowsDir, workflowId + ".json");
+                    string defPath = ResolveSafeFilePath(WorkflowsDir, workflowId + ".json");
                     if (File.Exists(defPath)) File.Delete(defPath);
 
-                    string runPath = Path.Combine(RunsDir, workflowId + "_runs.json");
+                    string runPath = ResolveSafeFilePath(RunsDir, workflowId + "_runs.json");
                     if (File.Exists(runPath)) File.Delete(runPath);
                     return true;
                 }
@@ -743,7 +804,7 @@ namespace LeeExcel
 
                 // 8. 执行 Step 2（消费 Step 1 确权输出）
                 record.phase = "step2";
-                var r2 = ExecuteStep(step2, app, targetWb, r1.outputRef);
+                var r2 = ExecuteStep(step2, app, targetWb, r1.outputRef, record.snapshotId);
                 record.stepResults.Add(r2);
 
                 if (r2.status != "success")
@@ -788,13 +849,14 @@ namespace LeeExcel
                 return "找不到 ID 为 " + step.macroParams.scriptId + " 的宏脚本。";
             }
             string currentHash = VbaRunner.ComputeSha256(script.code ?? "");
-            if (!string.IsNullOrEmpty(step.macroParams.macroSha256))
+            if (string.IsNullOrWhiteSpace(step.macroParams.macroSha256))
             {
-                if (!string.Equals(currentHash, step.macroParams.macroSha256, StringComparison.OrdinalIgnoreCase))
-                {
-                    return string.Format("宏代码已发生变更（定义固化哈希: {0} vs 当前实际哈希: {1}）。系统拒绝隐式使用最新版本，请重新在工作流中确认并保存新版本。",
-                        step.macroParams.macroSha256, currentHash);
-                }
+                return "工作流定义缺少宏代码完整性哈希 (macroSha256)，系统拒绝跳过完整性校验，请重新保存工作流定义。";
+            }
+            if (!string.Equals(currentHash, step.macroParams.macroSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                return string.Format("宏代码已发生变更（定义固化哈希: {0} vs 当前实际哈希: {1}）。系统拒绝隐式使用最新版本，请重新在工作流中确认并保存新版本。",
+                    step.macroParams.macroSha256, currentHash);
             }
             return null;
         }
@@ -803,7 +865,8 @@ namespace LeeExcel
             WorkflowStepDefinition step,
             dynamic app,
             dynamic targetWb,
-            StepOutputReference prevOutput)
+            StepOutputReference prevOutput,
+            string workflowSnapshotId = null)
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var res = new StepRunResult
@@ -961,17 +1024,18 @@ namespace LeeExcel
                         return res;
                     }
 
+                    int detailRows = recExec.exportedRowCount > 0 ? recExec.exportedRowCount : 1;
                     res.status = "success";
                     res.summaryText = recExec.message;
                     res.outputRef = new StepOutputReference
                     {
                         targetWorkbookName = (string)targetWb.Name,
                         sheetName = recExec.resultSheetName,
-                        rangeAddress = "A1:" + recExec.exportedRowCount,
+                        rangeAddress = "A6:E" + (6 + detailRows),
                         hasHeader = true,
-                        headerRowIndex = 1,
-                        rowCount = recExec.exportedRowCount,
-                        columnCount = (p.compareCols != null ? p.compareCols.Count : 1) + 2
+                        headerRowIndex = 6,
+                        rowCount = detailRows,
+                        columnCount = 5
                     };
                     return res;
                 }
@@ -988,8 +1052,20 @@ namespace LeeExcel
                         return res;
                     }
 
-                    // 准备参数
-                    var runParams = p.parameters != null ? new List<VbaParameterInput>(p.parameters) : new List<VbaParameterInput>();
+                    // 深拷贝参数，避免修改 rp.value 污染内存中的 WorkflowDefinition
+                    var runParams = new List<VbaParameterInput>();
+                    if (p.parameters != null)
+                    {
+                        foreach (var item in p.parameters)
+                        {
+                            if (item == null) continue;
+                            runParams.Add(new VbaParameterInput
+                            {
+                                name = item.name,
+                                value = item.value
+                            });
+                        }
+                    }
 
                     // 若声明需要前序输出并包含输出目标表
                     if (step.inputSource == "prev_step_output" && prevOutput != null && !string.IsNullOrEmpty(prevOutput.sheetName))
@@ -997,7 +1073,7 @@ namespace LeeExcel
                         // 若宏参数包含 Sheet 或 Range，尝试自动补齐或核验
                         foreach (var rp in runParams)
                         {
-                            if (rp.name.IndexOf("sheet", StringComparison.OrdinalIgnoreCase) >= 0)
+                            if (!string.IsNullOrEmpty(rp.name) && rp.name.IndexOf("sheet", StringComparison.OrdinalIgnoreCase) >= 0)
                             {
                                 rp.value = prevOutput.sheetName;
                             }
@@ -1150,7 +1226,7 @@ namespace LeeExcel
                         errorHandling = p.errorHandling
                     };
 
-                    var qcRes = ChartService.ExecuteQuickChart(app, qcP, skipSnapshot: true, existingSnapshotId: null);
+                    var qcRes = ChartService.ExecuteQuickChart(app, qcP, skipSnapshot: true, existingSnapshotId: workflowSnapshotId);
 
                     if (!qcRes.ok)
                     {
@@ -1201,13 +1277,13 @@ namespace LeeExcel
 
         private static void SaveRunRecord(WorkflowRunRecord record)
         {
-            if (record == null || string.IsNullOrEmpty(record.workflowId)) return;
+            if (record == null || !IsSafeWorkflowId(record.workflowId) || string.Equals(record.workflowId, "unknown", StringComparison.OrdinalIgnoreCase)) return;
             EnsureDirectories();
             lock (_fileLock)
             {
                 try
                 {
-                    string path = Path.Combine(RunsDir, record.workflowId + "_runs.json");
+                    string path = ResolveSafeFilePath(RunsDir, record.workflowId + "_runs.json");
                     var list = new List<WorkflowRunRecord>();
                     if (File.Exists(path))
                     {
@@ -1222,7 +1298,7 @@ namespace LeeExcel
                         list.RemoveRange(20, list.Count - 20);
                     }
 
-                    File.WriteAllText(path, SimpleJson.Serialize(list), Encoding.UTF8);
+                    WriteAllTextAtomic(path, SimpleJson.Serialize(list));
                 }
                 catch { }
             }

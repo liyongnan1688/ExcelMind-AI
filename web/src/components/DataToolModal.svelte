@@ -3017,6 +3017,218 @@
   .datatool-content-body input[type="number"] {
     min-width: 0;
   }
+
+  /* 补齐确认弹窗与错误横幅所需的独立样式（项目未引入 Tailwind CSS，避免弹窗沦为流式节点被容器裁剪） */
+  .fixed {
+    position: fixed;
+  }
+  .inset-0 {
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+  }
+  .z-60 {
+    z-index: 1050;
+  }
+  .bg-black\/60 {
+    background: rgba(0, 0, 0, 0.55);
+  }
+  .backdrop-blur-xs {
+    backdrop-filter: blur(2px);
+  }
+  .flex {
+    display: flex;
+  }
+  .flex-wrap {
+    flex-wrap: wrap;
+  }
+  .items-center {
+    align-items: center;
+  }
+  .justify-center {
+    justify-content: center;
+  }
+  .justify-end {
+    justify-content: flex-end;
+  }
+  .grid-cols-5 {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .gap-2\.5 {
+    gap: 10px;
+  }
+  .p-3 {
+    padding: 12px;
+  }
+  .p-3\.5 {
+    padding: 14px;
+  }
+  .p-4 {
+    padding: 16px;
+  }
+  .p-5 {
+    padding: 20px;
+  }
+  .px-3\.5 {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+  .px-4 {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .py-1\.5 {
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+  .pt-1 {
+    padding-top: 4px;
+  }
+  .w-full {
+    width: 100%;
+  }
+  .w-8 {
+    width: 32px;
+  }
+  .h-8 {
+    height: 32px;
+  }
+  .max-w-md {
+    max-width: 448px;
+  }
+  .max-w-lg {
+    max-width: 512px;
+  }
+  .max-h-24 {
+    max-height: 96px;
+  }
+  .rounded {
+    border-radius: 4px;
+  }
+  .rounded-md {
+    border-radius: 6px;
+  }
+  .rounded-lg {
+    border-radius: 8px;
+  }
+  .rounded-xl {
+    border-radius: 12px;
+  }
+  .rounded-full {
+    border-radius: 9999px;
+  }
+  .shadow-sm {
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+  .shadow-2xl {
+    box-shadow: 0 20px 40px rgba(0, 0, 0, 0.28);
+  }
+  .border {
+    border: 1px solid var(--office-border);
+  }
+  .border-gray-200 {
+    border-color: #e5e7eb;
+  }
+  .border-emerald-200 {
+    border-color: #a7f3d0;
+  }
+  .border-red-200 {
+    border-color: #fecaca;
+  }
+  .bg-white {
+    background-color: #ffffff;
+  }
+  .bg-gray-50 {
+    background-color: #f9fafb;
+  }
+  .bg-red-50 {
+    background-color: #fef2f2;
+  }
+  .bg-emerald-50\/60 {
+    background-color: rgba(236, 253, 245, 0.65);
+  }
+  .bg-emerald-100 {
+    background-color: #d1fae5;
+  }
+  .bg-emerald-600 {
+    background-color: #059669;
+  }
+  .bg-emerald-600:hover {
+    background-color: #047857;
+  }
+  .bg-indigo-100 {
+    background-color: #e0e7ff;
+  }
+  .bg-indigo-600 {
+    background-color: #4f46e5;
+  }
+  .bg-indigo-600:hover {
+    background-color: #4338ca;
+  }
+  .text-white {
+    color: #ffffff;
+  }
+  .text-gray-900 {
+    color: #111827;
+  }
+  .text-gray-800 {
+    color: #1f2937;
+  }
+  .text-gray-600 {
+    color: #4b5563;
+  }
+  .text-gray-500 {
+    color: #6b7280;
+  }
+  .text-red-700 {
+    color: #b91c1c;
+  }
+  .text-amber-700 {
+    color: #b45309;
+  }
+  .text-emerald-600 {
+    color: #059669;
+  }
+  .text-emerald-700 {
+    color: #047857;
+  }
+  .text-indigo-700 {
+    color: #4338ca;
+  }
+  .text-sm {
+    font-size: 14px;
+  }
+  .text-xs {
+    font-size: 12px;
+  }
+  .text-\[11px\] {
+    font-size: 11px;
+  }
+  .font-bold {
+    font-weight: 700;
+  }
+  .font-semibold {
+    font-weight: 600;
+  }
+  .font-medium {
+    font-weight: 500;
+  }
+  .font-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  .break-all {
+    word-break: break-all;
+  }
+  .space-y-4 > :global(* + *) {
+    margin-top: 14px;
+  }
+  .space-y-2 > :global(* + *) {
+    margin-top: 8px;
+  }
+  .space-y-1 > :global(* + *) {
+    margin-top: 4px;
+  }
 </style>
 
 

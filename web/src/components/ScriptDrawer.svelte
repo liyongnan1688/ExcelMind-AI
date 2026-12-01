@@ -181,10 +181,13 @@
 
   export async function refreshScripts() {
     isLoading = true;
-    const res = await bridge.send<ScriptItem[]>('list_scripts');
-    isLoading = false;
-    if (res.ok && res.data) {
-      scripts = res.data;
+    try {
+      const res = await bridge.send<ScriptItem[]>('list_scripts');
+      if (res.ok && res.data) {
+        scripts = res.data;
+      }
+    } finally {
+      isLoading = false;
     }
   }
 
@@ -475,6 +478,7 @@
       return;
     }
 
+    if (isSaving) return;
     isSaving = true;
 
     const payload = {
@@ -490,26 +494,31 @@
       overwrite: forceOverwrite ? 'true' : 'false',
     };
 
-    const res = await bridge.send<{ id: string; displayName: string }>('save_script', payload);
-    isSaving = false;
+    try {
+      const res = await bridge.send<{ id: string; displayName: string }>('save_script', payload);
 
-    if (res.ok) {
-      importSuccessMessage = res.message || '宏已成功保存到本地宏库！';
-      showOverwriteConfirm = false;
-      pendingOverwritePayload = null;
-      await refreshScripts();
-      // 切换至列表
-      setTimeout(() => {
-        activeTab = 'list';
-        importSuccessMessage = '';
-      }, 800);
-    } else {
-      if (res.error === 'DUPLICATE_NAME') {
-        pendingOverwritePayload = payload;
-        showOverwriteConfirm = true;
+      if (res.ok) {
+        importSuccessMessage = res.message || '宏已成功保存到本地宏库！';
+        showOverwriteConfirm = false;
+        pendingOverwritePayload = null;
+        await refreshScripts();
+        // 切换至列表
+        setTimeout(() => {
+          activeTab = 'list';
+          importSuccessMessage = '';
+        }, 800);
       } else {
-        importErrorMessage = '保存失败: ' + (res.message || res.error);
+        if (res.error === 'DUPLICATE_NAME') {
+          pendingOverwritePayload = payload;
+          showOverwriteConfirm = true;
+        } else {
+          importErrorMessage = '保存失败: ' + (res.message || res.error);
+        }
       }
+    } catch (e: any) {
+      importErrorMessage = '保存异常: ' + (e?.message || String(e));
+    } finally {
+      isSaving = false;
     }
   }
 
@@ -694,8 +703,15 @@
     return '包含暂不支持的参数签名或过程格式';
   }
 
-  // 运行前入口确认流程 (异步加载真实工作表与过程签名)
+  let runModalLoadSeq = 0;
+
+  // 运行前入口确认流程 (异步加载真实工作表与过程签名，先重置旧状态并用序号丢弃过期响应)
   async function handleOpenRunModal(script: ScriptItem) {
+    const seq = ++runModalLoadSeq;
+    runModalEntryPoints = [];
+    runModalSelectedEntryPoint = '';
+    runModalParamValues = {};
+    runModalParamErrors = {};
     runModalScript = script;
     runModalShowCode = false;
     runModalTargetError = '';
@@ -711,6 +727,7 @@
         targetWorkbookName: workbook?.name,
         targetWorkbookFullName: workbook?.fullName,
       });
+      if (seq !== runModalLoadSeq || !runModalScript) return;
       if (sheetRes.ok && sheetRes.sheets) {
         runModalTargetSheets = sheetRes.sheets;
         runModalActiveSheet = sheetRes.activeSheet || sheetRes.sheets[0] || '';
@@ -723,12 +740,15 @@
     let entryPoints: VbaEntryPointInfo[] = [];
     try {
       const res = await bridge.inspectMacroSignature(script.code);
+      if (seq !== runModalLoadSeq || !runModalScript) return;
       if (res.ok && res.entryPoints) {
         entryPoints = res.entryPoints;
       }
     } catch {
       // 容灾
     }
+
+    if (seq !== runModalLoadSeq || !runModalScript) return;
 
     if (entryPoints.length === 0 && script.candidateEntryPoints && script.candidateEntryPoints.length > 0) {
       entryPoints = script.candidateEntryPoints;
@@ -900,10 +920,12 @@
     }
   }
 
-  // 编辑并另存为新版本
+  // 编辑并另存为新版本（清空旧本地导入原始字节，避免跨宏污染）
   function handleEditAsNew(script: ScriptItem) {
     activeTab = 'import';
     importSourceType = 'paste';
+    importRawBuffer = null;
+    importRawBytesBase64 = '';
     importFileName = script.originalFileName || '';
     importEncoding = script.encoding || 'UTF-8';
     importCode = script.code;

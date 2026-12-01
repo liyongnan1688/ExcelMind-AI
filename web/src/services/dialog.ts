@@ -24,14 +24,19 @@ export const dialogStore = writable<DialogState>({
 
 export function showConfirm(options: ConfirmOptions): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
-    dialogStore.set({
-      isOpen: true,
-      title: options.title,
-      message: options.message,
-      confirmText: options.confirmText || '确定',
-      cancelText: options.cancelText || '取消',
-      danger: !!options.danger,
-      resolve,
+    dialogStore.update((prev) => {
+      if (prev.resolve) {
+        try { prev.resolve(false); } catch {}
+      }
+      return {
+        isOpen: true,
+        title: options.title,
+        message: options.message,
+        confirmText: options.confirmText || '确定',
+        cancelText: options.cancelText || '取消',
+        danger: !!options.danger,
+        resolve,
+      };
     });
   });
 }

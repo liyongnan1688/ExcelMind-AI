@@ -76,7 +76,10 @@ class ToolGatewayService {
       try {
         const raw = localStorage.getItem('excelmind_mcp_servers');
         if (raw) {
-          this.customServers = JSON.parse(raw);
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            this.customServers = parsed;
+          }
         }
       } catch (e) {
         console.warn('[ToolGateway] 读取外部 MCP 配置异常:', e);

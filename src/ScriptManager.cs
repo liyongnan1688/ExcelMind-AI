@@ -183,8 +183,14 @@ namespace LeeExcel
                 return true;
             }
 
-            // 2. 若元数据 ID 未命中，再按磁盘物理文件名精准查找（兼容通过直接文件名或无元数据旧文件的操作）
-            string baseName = idOrFileName;
+            // 2. 若元数据 ID 未命中，再按磁盘物理文件名精准查找（严格禁止路径穿越，仅允许单段文件名）
+            if (idOrFileName.Contains("/") || idOrFileName.Contains("\\") || idOrFileName.Contains("..") || idOrFileName.Contains(":"))
+            {
+                error = "非法的脚本标识符或文件名（禁止包含路径分隔符或相对路径）。";
+                return false;
+            }
+            string safeLeafName = Path.GetFileName(idOrFileName);
+            string baseName = safeLeafName;
             if (baseName.EndsWith(".meta.json", StringComparison.OrdinalIgnoreCase))
             {
                 baseName = baseName.Substring(0, baseName.Length - ".meta.json".Length);
@@ -193,8 +199,24 @@ namespace LeeExcel
             {
                 baseName = Path.GetFileNameWithoutExtension(baseName);
             }
-            string directBas = Path.Combine(ScriptsDir, baseName + ".bas");
-            string directMeta = Path.Combine(ScriptsDir, baseName + ".meta.json");
+            if (string.IsNullOrWhiteSpace(baseName))
+            {
+                error = "脚本名称无效。";
+                return false;
+            }
+            string scriptsRootFull = Path.GetFullPath(ScriptsDir);
+            if (!scriptsRootFull.EndsWith(Path.DirectorySeparatorChar.ToString()))
+            {
+                scriptsRootFull += Path.DirectorySeparatorChar;
+            }
+            string directBas = Path.GetFullPath(Path.Combine(scriptsRootFull, baseName + ".bas"));
+            string directMeta = Path.GetFullPath(Path.Combine(scriptsRootFull, baseName + ".meta.json"));
+            if (!directBas.StartsWith(scriptsRootFull, StringComparison.OrdinalIgnoreCase) ||
+                !directMeta.StartsWith(scriptsRootFull, StringComparison.OrdinalIgnoreCase))
+            {
+                error = "检测到非法路径穿越，已安全阻断。";
+                return false;
+            }
 
             if (File.Exists(directBas) || File.Exists(directMeta))
             {
@@ -486,6 +508,10 @@ namespace LeeExcel
                     }
                 }
 
+                string basFullPath = null;
+                string metaFullPath = null;
+                Dictionary<string, object> preservedMeta = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+
                 if (string.IsNullOrEmpty(id))
                 {
                     // 生成安全唯一的 ID
@@ -494,36 +520,79 @@ namespace LeeExcel
                 }
                 else
                 {
-                    foreach (char c in Path.GetInvalidFileNameChars())
+                    // 若传入已有 ID，优先通过 ResolveScriptFiles 定位既有物理文件，避免编辑导入宏时产生同 ID 双文件
+                    string resolvedBas, resolvedMeta, resolvedId, resolveErr;
+                    if (ResolveScriptFiles(id, out resolvedBas, out resolvedMeta, out resolvedId, out resolveErr))
                     {
-                        id = id.Replace(c, '_');
+                        id = resolvedId;
+                        basFullPath = resolvedBas;
+                        metaFullPath = resolvedMeta;
+                        if (File.Exists(metaFullPath))
+                        {
+                            try
+                            {
+                                string oldMetaText = File.ReadAllText(metaFullPath, Encoding.UTF8);
+                                var oldFlat = SimpleJson.ParseFlatObject(oldMetaText);
+                                if (oldFlat != null)
+                                {
+                                    if (oldFlat.ContainsKey("createdAt")) preservedMeta["createdAt"] = oldFlat["createdAt"];
+                                    if (oldFlat.ContainsKey("lastExecutionResult")) preservedMeta["lastExecutionResult"] = oldFlat["lastExecutionResult"];
+                                    if (oldFlat.ContainsKey("lastExecutedAt")) preservedMeta["lastExecutedAt"] = oldFlat["lastExecutedAt"];
+                                    if (oldFlat.ContainsKey("isFavorite")) preservedMeta["isFavorite"] = string.Equals(oldFlat["isFavorite"], "true", StringComparison.OrdinalIgnoreCase);
+                                    if (oldFlat.ContainsKey("tags")) preservedMeta["tags"] = SimpleJson.ParseStringList(oldFlat["tags"]);
+                                    if (oldFlat.ContainsKey("runHistory")) preservedMeta["runHistory"] = SimpleJson.DeserializeList<RunRecordDto>(oldFlat["runHistory"]);
+                                    if (oldFlat.ContainsKey("parameters")) preservedMeta["parameters"] = SimpleJson.DeserializeList<ScriptParameterDef>(oldFlat["parameters"]);
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    else
+                    {
+                        foreach (char c in Path.GetInvalidFileNameChars())
+                        {
+                            id = id.Replace(c, '_');
+                        }
                     }
                 }
 
                 savedId = id;
-                string basFileName = id.EndsWith(".bas", StringComparison.OrdinalIgnoreCase) ? id : id + ".bas";
-                string baseName = Path.GetFileNameWithoutExtension(basFileName);
-                string basFullPath = Path.Combine(ScriptsDir, basFileName);
-                string metaFullPath = Path.Combine(ScriptsDir, baseName + ".meta.json");
+                if (string.IsNullOrEmpty(basFullPath) || string.IsNullOrEmpty(metaFullPath))
+                {
+                    string basFileName = id.EndsWith(".bas", StringComparison.OrdinalIgnoreCase) ? id : id + ".bas";
+                    string baseName = Path.GetFileNameWithoutExtension(basFileName);
+                    basFullPath = Path.Combine(ScriptsDir, basFileName);
+                    metaFullPath = Path.Combine(ScriptsDir, baseName + ".meta.json");
+                }
 
-                // 1. 原文保真保存：写入纯净的原始源码（严禁强行添加注释头或修改正文）
-                File.WriteAllText(basFullPath, code, Encoding.UTF8);
+                // 1. 原文保真保存：写入纯净的原始源码（原子替换，严禁强行添加注释头或修改正文）
+                string basTemp = basFullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllText(basTemp, code, Encoding.UTF8);
+                    if (File.Exists(basFullPath)) File.Replace(basTemp, basFullPath, null);
+                    else File.Move(basTemp, basFullPath);
+                }
+                finally
+                {
+                    try { if (File.Exists(basTemp)) File.Delete(basTemp); } catch { }
+                }
 
-                // 2. 独立元数据持久化：保存显示名称、编码、哈希、入口等结构化信息
+                // 2. 独立元数据持久化：合并保留既有 tags/isFavorite/runHistory/parameters/createdAt
                 string hash = ComputeSha256(code);
                 string nowStr = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
 
-                string origCreated = nowStr;
-                string prevLastRes = "未运行";
-                string prevLastTime = "";
-                if (sameNameItem != null)
-                {
-                    origCreated = sameNameItem.createdAt ?? nowStr;
-                    prevLastRes = sameNameItem.lastExecutionResult ?? "未运行";
-                    prevLastTime = sameNameItem.lastExecutedAt ?? "";
-                }
+                string origCreated = preservedMeta.ContainsKey("createdAt") && preservedMeta["createdAt"] != null
+                    ? preservedMeta["createdAt"].ToString()
+                    : (sameNameItem != null && !string.IsNullOrEmpty(sameNameItem.createdAt) ? sameNameItem.createdAt : nowStr);
+                string prevLastRes = preservedMeta.ContainsKey("lastExecutionResult") && preservedMeta["lastExecutionResult"] != null
+                    ? preservedMeta["lastExecutionResult"].ToString()
+                    : (sameNameItem != null && !string.IsNullOrEmpty(sameNameItem.lastExecutionResult) ? sameNameItem.lastExecutionResult : "未运行");
+                string prevLastTime = preservedMeta.ContainsKey("lastExecutedAt") && preservedMeta["lastExecutedAt"] != null
+                    ? preservedMeta["lastExecutedAt"].ToString()
+                    : (sameNameItem != null && !string.IsNullOrEmpty(sameNameItem.lastExecutedAt) ? sameNameItem.lastExecutedAt : "");
 
-                var meta = new Dictionary<string, string>
+                var meta = new Dictionary<string, object>
                 {
                     { "id", id },
                     { "name", displayName },
@@ -539,11 +608,28 @@ namespace LeeExcel
                     { "createdAt", origCreated },
                     { "updatedAt", nowStr },
                     { "lastExecutionResult", prevLastRes },
-                    { "lastExecutedAt", prevLastTime }
+                    { "lastExecutedAt", prevLastTime },
+                    { "isFavorite", preservedMeta.ContainsKey("isFavorite") ? preservedMeta["isFavorite"] : false },
+                    { "tags", preservedMeta.ContainsKey("tags") ? preservedMeta["tags"] : new List<string>() },
+                    { "runHistory", preservedMeta.ContainsKey("runHistory") ? preservedMeta["runHistory"] : new List<RunRecordDto>() }
                 };
+                if (preservedMeta.ContainsKey("parameters"))
+                {
+                    meta["parameters"] = preservedMeta["parameters"];
+                }
 
                 string metaJson = SimpleJson.Serialize(meta);
-                File.WriteAllText(metaFullPath, metaJson, Encoding.UTF8);
+                string metaTemp = metaFullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllText(metaTemp, metaJson, Encoding.UTF8);
+                    if (File.Exists(metaFullPath)) File.Replace(metaTemp, metaFullPath, null);
+                    else File.Move(metaTemp, metaFullPath);
+                }
+                finally
+                {
+                    try { if (File.Exists(metaTemp)) File.Delete(metaTemp); } catch { }
+                }
 
                 return true;
             }

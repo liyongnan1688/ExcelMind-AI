@@ -357,9 +357,23 @@ namespace LeeExcel
                 return res;
             }
 
-            // 有显式参数需求，必须校验用户提供的参数
+            // 有显式参数需求，仅当存在必需参数（!isOptional）且未传任何参数时阻断
+            bool hasRequiredParams = false;
+            foreach (var p in explicitParams)
+            {
+                if (!p.isOptional)
+                {
+                    hasRequiredParams = true;
+                    break;
+                }
+            }
+
             if (parameters == null || parameters.Count == 0)
             {
+                if (!hasRequiredParams)
+                {
+                    return res;
+                }
                 res.isOk = false;
                 res.failureStage = "parameter_missing";
                 var missingNames = new List<string>();
@@ -831,6 +845,7 @@ namespace LeeExcel
 
                 var callArgs = new List<string>();
                 int pCounter = 0;
+                int explicitIdx = 0;
                 foreach (var pDef in chosenProc.parameters)
                 {
                     pCounter++;
@@ -841,8 +856,25 @@ namespace LeeExcel
                     }
 
                     var input = FindInputParam(parameters, pDef.name);
+                    if (input == null && parameters != null && explicitIdx < parameters.Count)
+                    {
+                        input = parameters[explicitIdx];
+                    }
+                    explicitIdx++;
+
                     object val = input != null ? input.value : null;
+                    bool isOmitted = (val == null || (val is string && string.IsNullOrEmpty((string)val)));
+                    if (isOmitted && pDef.isOptional)
+                    {
+                        // 省略的可选参数在调用位置留空，保留 VBA 过程自身声明的默认值
+                        callArgs.Add("");
+                        continue;
+                    }
+
                     string vName = "p_" + pDef.name + "_" + pCounter;
+                    string vbaDeclType = !string.IsNullOrWhiteSpace(pDef.rawType) ? pDef.rawType.Trim() : pDef.type;
+                    if (vbaDeclType.StartsWith("Excel.", StringComparison.OrdinalIgnoreCase)) vbaDeclType = vbaDeclType.Substring(6);
+                    else if (vbaDeclType.StartsWith("VBA.", StringComparison.OrdinalIgnoreCase)) vbaDeclType = vbaDeclType.Substring(4);
 
                     if (string.Equals(pDef.type, "Worksheet", StringComparison.OrdinalIgnoreCase))
                     {
@@ -873,15 +905,23 @@ namespace LeeExcel
                     }
                     else if (string.Equals(pDef.type, "Long", StringComparison.OrdinalIgnoreCase))
                     {
-                        long lVal = Convert.ToInt64(val);
-                        sbWrapper.AppendLine("    Dim " + vName + " As Long");
+                        long lVal = Convert.ToInt64(val, System.Globalization.CultureInfo.InvariantCulture);
+                        string intDecl = (string.Equals(vbaDeclType, "Integer", StringComparison.OrdinalIgnoreCase) ||
+                                          string.Equals(vbaDeclType, "Byte", StringComparison.OrdinalIgnoreCase) ||
+                                          string.Equals(vbaDeclType, "LongLong", StringComparison.OrdinalIgnoreCase) ||
+                                          string.Equals(vbaDeclType, "LongPtr", StringComparison.OrdinalIgnoreCase))
+                            ? vbaDeclType : "Long";
+                        sbWrapper.AppendLine("    Dim " + vName + " As " + intDecl);
                         sbWrapper.AppendLine("    " + vName + " = " + lVal.ToString(System.Globalization.CultureInfo.InvariantCulture));
                         callArgs.Add(vName);
                     }
                     else if (string.Equals(pDef.type, "Double", StringComparison.OrdinalIgnoreCase))
                     {
-                        double dVal = Convert.ToDouble(val);
-                        sbWrapper.AppendLine("    Dim " + vName + " As Double");
+                        double dVal = Convert.ToDouble(val, System.Globalization.CultureInfo.InvariantCulture);
+                        string fltDecl = (string.Equals(vbaDeclType, "Single", StringComparison.OrdinalIgnoreCase) ||
+                                          string.Equals(vbaDeclType, "Currency", StringComparison.OrdinalIgnoreCase))
+                            ? vbaDeclType : "Double";
+                        sbWrapper.AppendLine("    Dim " + vName + " As " + fltDecl);
                         sbWrapper.AppendLine("    " + vName + " = " + dVal.ToString("G", System.Globalization.CultureInfo.InvariantCulture));
                         callArgs.Add(vName);
                     }
@@ -899,12 +939,18 @@ namespace LeeExcel
                         string s = val != null ? val.ToString().Trim() : "";
                         if (!DateTime.TryParseExact(s, new[] { "yyyy-MM-dd", "yyyy-MM-dd HH:mm:ss", "yyyy/MM/dd", "yyyy/MM/dd HH:mm:ss" }, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out dt))
                         {
-                            dt = DateTime.Parse(s);
+                            dt = DateTime.Parse(s, System.Globalization.CultureInfo.InvariantCulture);
                         }
                         sbWrapper.AppendLine("    Dim " + vName + " As Date");
                         sbWrapper.AppendLine("    " + vName + " = DateSerial(" + dt.Year + ", " + dt.Month + ", " + dt.Day + ") + TimeSerial(" + dt.Hour + ", " + dt.Minute + ", " + dt.Second + ")");
                         callArgs.Add(vName);
                     }
+                }
+
+                // 去除尾部多余空位省略参数
+                while (callArgs.Count > 0 && string.IsNullOrEmpty(callArgs[callArgs.Count - 1]))
+                {
+                    callArgs.RemoveAt(callArgs.Count - 1);
                 }
 
                 sbWrapper.AppendLine("    Call " + chosenProc.name + "(" + string.Join(", ", callArgs.ToArray()) + ")");
@@ -1095,28 +1141,53 @@ namespace LeeExcel
                 }
                 catch { }
 
-                // 9. 运行期守望与挂起保护（绝不杀 Excel 进程，保障快照与用户其他工作簿安全）
-                string macroAddress = "'" + targetWbName + "'!" + callMacroName;
+                // 9. 运行期守望与挂起保护（在 Excel STA 主线程直接调用 app.Run，彻底杜绝 MTA 跨套间 COM 死锁）
+                string escapedWbName = (targetWbName ?? "").Replace("'", "''");
+                string qualifiedMacroName = (!string.IsNullOrEmpty(moduleName) && !callMacroName.Contains("."))
+                    ? (moduleName + "." + callMacroName)
+                    : callMacroName;
+                string macroAddress = "'" + escapedWbName + "'!" + qualifiedMacroName;
                 int timeoutSeconds = 45;
                 bool isTimedOut = false;
                 Exception runException = null;
 
                 uint excelPid = 0;
+                IntPtr excelHwnd = IntPtr.Zero;
                 try
                 {
-                    IntPtr excelHwnd = new IntPtr(Convert.ToInt64(app.Hwnd));
+                    excelHwnd = new IntPtr(Convert.ToInt64(app.Hwnd));
                     GetWindowThreadProcessId(excelHwnd, out excelPid);
                 }
                 catch { }
 
+                var runWatch = System.Diagnostics.Stopwatch.StartNew();
                 using (var cts = new System.Threading.CancellationTokenSource())
                 {
                     var watchdog = System.Threading.Tasks.Task.Run(() =>
                     {
+                        bool interruptPosted = false;
                         while (!cts.Token.IsCancellationRequested)
                         {
                             try
                             {
+                                if (!interruptPosted && runWatch.ElapsedMilliseconds > timeoutSeconds * 1000)
+                                {
+                                    isTimedOut = true;
+                                    interruptPosted = true;
+                                    if (excelHwnd != IntPtr.Zero)
+                                    {
+                                        // 通过异步窗口消息发送取消/ESC 中断指令，避免在后台线程调用 COM 或同步 SendMessage
+                                        const uint WM_KEYDOWN = 0x0100;
+                                        const uint WM_KEYUP = 0x0101;
+                                        const int VK_CANCEL = 0x03;
+                                        const int VK_ESCAPE = 0x1B;
+                                        PostMessage(excelHwnd, WM_KEYDOWN, (IntPtr)VK_CANCEL, IntPtr.Zero);
+                                        PostMessage(excelHwnd, WM_KEYUP, (IntPtr)VK_CANCEL, IntPtr.Zero);
+                                        PostMessage(excelHwnd, WM_KEYDOWN, (IntPtr)VK_ESCAPE, IntPtr.Zero);
+                                        PostMessage(excelHwnd, WM_KEYUP, (IntPtr)VK_ESCAPE, IntPtr.Zero);
+                                    }
+                                }
+
                                 EnumWindows((hWnd, lParam) =>
                                 {
                                     try
@@ -1174,7 +1245,7 @@ namespace LeeExcel
                                                                 // 特征2：Static 控件包含错误关键字
                                                                 if (cCls.ToString() == "Static" && !string.IsNullOrWhiteSpace(ct))
                                                                 {
-                                                                    if (ct.Contains("错误") || ct.Contains("error") || ct.Contains("缺少") || ct.Contains("1004"))
+                                                                    if (ct.Contains("错误") || ct.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0 || ct.Contains("缺少") || ct.Contains("1004"))
                                                                     {
                                                                         isConfirmedVbaErrorDialog = true;
                                                                         tempCapturedError = ct;
@@ -1202,11 +1273,11 @@ namespace LeeExcel
 
                                                         if (btnEndHwnd != IntPtr.Zero)
                                                         {
-                                                            SendMessage(btnEndHwnd, BM_CLICK, IntPtr.Zero, IntPtr.Zero);
+                                                            PostMessage(btnEndHwnd, BM_CLICK, IntPtr.Zero, IntPtr.Zero);
                                                         }
 
-                                                        SendMessage(hWnd, WM_COMMAND, (IntPtr)4800, IntPtr.Zero); // VBA 运行时错误弹窗的“结束(&E)”按钮 ID
-                                                        SendMessage(hWnd, WM_COMMAND, (IntPtr)1, IntPtr.Zero);    // 编译错误确定按钮
+                                                        PostMessage(hWnd, WM_COMMAND, (IntPtr)4800, IntPtr.Zero); // VBA 运行时错误弹窗的“结束(&E)”按钮 ID
+                                                        PostMessage(hWnd, WM_COMMAND, (IntPtr)1, IntPtr.Zero);    // 编译错误确定按钮
                                                         PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                                                     }
                                                 }
@@ -1222,31 +1293,29 @@ namespace LeeExcel
                         }
                     });
 
-                    var runTask = System.Threading.Tasks.Task.Run(() =>
+                    // 直接在当前 Excel STA 线程执行 app.Run，避免跨 MTA 套间封送引发 COM 死锁
+                    try
                     {
-                        try
-                        {
-                            app.Run(macroAddress, targetWorkbook);
-                        }
-                        catch (Exception rx)
-                        {
-                            runException = rx;
-                        }
-                    });
+                        app.Run(macroAddress, targetWorkbook);
+                    }
+                    catch (Exception rx)
+                    {
+                        runException = rx;
+                    }
+                    runWatch.Stop();
 
                     string hangPhase = null;
                     string hangSummary = null;
                     string hangError = null;
                     string hangRiskNotice = null;
 
-                    if (!runTask.Wait(timeoutSeconds * 1000))
+                    if (isTimedOut)
                     {
-                        isTimedOut = true;
-                        // 1. 记录初始阶段：疑似挂起，中断请求已发送（绝不假定停止成功）
+                        // 1. 记录初始阶段：疑似挂起，中断请求已发送
                         hangPhase = "hang_suspected_interrupt_sent";
                         hangSummary = "执行疑似挂起：宏运行已超过 " + timeoutSeconds + " 秒无响应，已发送中断指令";
 
-                        // 2. 发送 VBE Reset(ID 228) 尝试停止宏
+                        // 2. 发送 VBE Reset(ID 228) 确保清理 VBA 执行上下文
                         try
                         {
                             dynamic resetBtn = app.VBE.CommandBars.FindControl(Type.Missing, 228);
@@ -1257,23 +1326,16 @@ namespace LeeExcel
                         }
                         catch { }
 
-                        // 3. 严格实测证实恢复判定：必须同时满足以下4项，才允许记录为“中断并恢复”
-                        // (a) 宏执行线程是否在 3 秒内退出
-                        bool macroStopped = runTask.Wait(3000);
-
-                        // (b) Excel COM 接口是否恢复响应
+                        // 3. 在当前 STA 线程实测证实恢复判定
+                        bool macroStopped = true;
                         bool comResponsive = false;
-                        var comProbeTask = System.Threading.Tasks.Task.Run(() =>
+                        try
                         {
-                            try
-                            {
-                                var ready = app.Ready;
-                                var curName = (string)targetWorkbook.Name;
-                                comResponsive = true;
-                            }
-                            catch { }
-                        });
-                        comProbeTask.Wait(3000);
+                            var ready = app.Ready;
+                            var curName = (string)targetWorkbook.Name;
+                            comResponsive = true;
+                        }
+                        catch { }
 
                         // (c) 目标及其他工作簿是否可读
                         bool workbooksReadable = false;
@@ -1635,35 +1697,46 @@ namespace LeeExcel
 
                 if (excelAlive)
                 {
-                    try
+                    var restoreErrors = new List<string>();
+                    if (origScreenUpdating.HasValue)
                     {
-                        if (origScreenUpdating.HasValue) app.ScreenUpdating = origScreenUpdating.Value;
-                        if (origDisplayAlerts.HasValue) app.DisplayAlerts = origDisplayAlerts.Value;
-                        if (origEnableEvents.HasValue) app.EnableEvents = origEnableEvents.Value;
-                        if (origCalculation.HasValue) app.Calculation = origCalculation.Value;
-
-                        // 恢复后立即读回核对
-                        try { curUp = (bool)app.ScreenUpdating; } catch { }
-                        try { curAl = (bool)app.DisplayAlerts; } catch { }
-                        try { curEv = (bool)app.EnableEvents; } catch { }
-                        try { curCa = (int)app.Calculation; } catch { }
-
-                        bool allOk = true;
-                        if (origScreenUpdating.HasValue && curUp != origScreenUpdating.Value) allOk = false;
-                        if (origDisplayAlerts.HasValue && curAl != origDisplayAlerts.Value) allOk = false;
-                        if (origEnableEvents.HasValue && curEv != origEnableEvents.Value) allOk = false;
-                        if (origCalculation.HasValue && curCa != origCalculation.Value) allOk = false;
-
-                        stateMatched = allOk;
-                        stateDetail = allOk
-                            ? string.Format("宿主状态已精确恢复原值并读回核对一致 (Updating={0}, Alerts={1}, Events={2}, Calc={3})", curUp, curAl, curEv, curCa)
-                            : string.Format("宿主状态恢复读回不一致: 期望(Events={0}, Calc={1}), 实际(Events={2}, Calc={3})", origEnableEvents, origCalculation, curEv, curCa);
+                        try { app.ScreenUpdating = origScreenUpdating.Value; }
+                        catch (Exception exS) { restoreErrors.Add("ScreenUpdating:" + exS.Message); }
                     }
-                    catch (Exception stateEx)
+                    if (origDisplayAlerts.HasValue)
                     {
-                        stateMatched = false;
-                        stateDetail = "恢复宿主环境状态时捕获异常: " + stateEx.Message;
+                        try { app.DisplayAlerts = origDisplayAlerts.Value; }
+                        catch (Exception exA) { restoreErrors.Add("DisplayAlerts:" + exA.Message); }
                     }
+                    if (origEnableEvents.HasValue)
+                    {
+                        try { app.EnableEvents = origEnableEvents.Value; }
+                        catch (Exception exE) { restoreErrors.Add("EnableEvents:" + exE.Message); }
+                    }
+                    if (origCalculation.HasValue)
+                    {
+                        try { app.Calculation = origCalculation.Value; }
+                        catch (Exception exC) { restoreErrors.Add("Calculation:" + exC.Message); }
+                    }
+
+                    // 恢复后立即读回核对
+                    try { curUp = (bool)app.ScreenUpdating; } catch { }
+                    try { curAl = (bool)app.DisplayAlerts; } catch { }
+                    try { curEv = (bool)app.EnableEvents; } catch { }
+                    try { curCa = (int)app.Calculation; } catch { }
+
+                    bool allOk = restoreErrors.Count == 0;
+                    if (origScreenUpdating.HasValue && curUp != origScreenUpdating.Value) allOk = false;
+                    if (origDisplayAlerts.HasValue && curAl != origDisplayAlerts.Value) allOk = false;
+                    if (origEnableEvents.HasValue && curEv != origEnableEvents.Value) allOk = false;
+                    if (origCalculation.HasValue && curCa != origCalculation.Value) allOk = false;
+
+                    stateMatched = allOk;
+                    stateDetail = allOk
+                        ? string.Format("宿主状态已精确恢复原值并读回核对一致 (Updating={0}, Alerts={1}, Events={2}, Calc={3})", curUp, curAl, curEv, curCa)
+                        : string.Format("宿主状态恢复读回不一致: 期望(Events={0}, Calc={1}), 实际(Events={2}, Calc={3}){4}",
+                            origEnableEvents, origCalculation, curEv, curCa,
+                            restoreErrors.Count > 0 ? " [" + string.Join("; ", restoreErrors.ToArray()) + "]" : "");
                 }
                 else
                 {
@@ -1724,7 +1797,7 @@ namespace LeeExcel
                 try
                 {
                     dynamic candidateSheet = null;
-                    int maxCells = 0;
+                    long maxCells = 0;
                     foreach (dynamic sh in targetWb.Worksheets)
                     {
                         try
@@ -1741,7 +1814,7 @@ namespace LeeExcel
                                 // 若不是单格 $A$1，或者行数>1/列数>1，或者第一格有内容，优先作为被操作表
                                 if (addr != "$A$1" || rCount > 1 || cCount > 1 || val != null)
                                 {
-                                    int cellCount = rCount * cCount;
+                                    long cellCount = (long)rCount * (long)cCount;
                                     if (cellCount > maxCells)
                                     {
                                         maxCells = cellCount;
@@ -1841,7 +1914,12 @@ namespace LeeExcel
             try
             {
                 object hf = usedRange.HasFormula;
-                if (hf != null && !(hf is DBNull) && hf is bool && (bool)hf)
+                // DBNull.Value 表示区域内部分含公式、部分不含公式（混合存在）
+                if (hf is DBNull)
+                {
+                    return true;
+                }
+                if (hf != null && hf is bool && (bool)hf)
                 {
                     return true;
                 }
@@ -1872,6 +1950,11 @@ namespace LeeExcel
             {
                 dynamic borders = usedRange.Borders;
                 object lineStyle = borders.LineStyle;
+                // DBNull.Value 表示区域内部分单元格存在边框
+                if (lineStyle is DBNull)
+                {
+                    return true;
+                }
                 if (lineStyle != null && Convert.ToInt32(lineStyle) != -4142)
                 {
                     return true;
@@ -1887,6 +1970,11 @@ namespace LeeExcel
             {
                 dynamic interior = usedRange.Interior;
                 object colorIndex = interior.ColorIndex;
+                // DBNull.Value 表示区域内部分单元格存在底色填充
+                if (colorIndex is DBNull)
+                {
+                    return true;
+                }
                 if (colorIndex != null && Convert.ToInt32(colorIndex) != -4142)
                 {
                     return true;

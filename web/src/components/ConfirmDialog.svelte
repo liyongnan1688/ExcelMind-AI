@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { dialogStore, closeConfirm, type DialogState } from '../services/dialog';
   import { AlertTriangle } from 'lucide-svelte';
 
@@ -13,15 +14,26 @@
 
   let dialogElement: HTMLDivElement | null = null;
   let confirmButtonElement: HTMLButtonElement | null = null;
+  let focusTimer: ReturnType<typeof setTimeout> | null = null;
 
-  dialogStore.subscribe((val) => {
+  const unsubscribeDialog = dialogStore.subscribe((val) => {
     state = val;
     if (val.isOpen) {
-      setTimeout(() => {
+      if (focusTimer) clearTimeout(focusTimer);
+      focusTimer = setTimeout(() => {
+        focusTimer = null;
         if (confirmButtonElement) {
           confirmButtonElement.focus();
         }
       }, 30);
+    }
+  });
+
+  onDestroy(() => {
+    unsubscribeDialog();
+    if (focusTimer) {
+      clearTimeout(focusTimer);
+      focusTimer = null;
     }
   });
 
@@ -30,9 +42,6 @@
     if (e.key === 'Escape') {
       e.preventDefault();
       closeConfirm(false);
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      closeConfirm(true);
     } else if (e.key === 'Tab' && dialogElement) {
       // Focus lock / trap
       const focusables = dialogElement.querySelectorAll<HTMLElement>(
@@ -61,6 +70,7 @@
     role="presentation"
     onclick={() => closeConfirm(false)}
   >
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
     <div
       class="dialog-card"
       role="alertdialog"
@@ -70,7 +80,6 @@
       tabindex="-1"
       bind:this={dialogElement}
       onclick={(e) => e.stopPropagation()}
-      onkeydown={(e) => e.stopPropagation()}
     >
       <div class="dialog-header">
         {#if state.danger}

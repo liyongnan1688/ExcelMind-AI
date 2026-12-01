@@ -214,8 +214,8 @@ namespace LeeExcel
 
             var secretPatterns = new Dictionary<string, string>
             {
-                { "API_KEY_OR_TOKEN", @"(?i)(?:api[_-]?key|access[_-]?token|secret[_-]?key|bearer\s+[a-z0-9_\-\.]{12,})\s*[:=]\s*[""']?[a-z0-9_\-\.]{8,}[""']?" },
-                { "PASSWORD_IN_CODE", @"(?i)(?:password|passwd|pwd)\s*[:=]\s*[""'][^""'\r\n]{4,}[""']" },
+                { "API_KEY_OR_TOKEN", @"(?i)(?:(?:api[_-]?key|access[_-]?token|secret[_-]?key)\s*[:=]\s*[""']?[a-z0-9_\-\.]{8,}[""']?|Bearer\s+[a-z0-9_\-\.\+/=]{10,}|\bsk-[a-z0-9_\-]{20,})" },
+                { "PASSWORD_IN_CODE", @"(?i)(?:password|passwd|pwd)\s*[:=]\s*[""']?[^\s""'\r\n;]{4,}[""']?" },
                 { "PRIVATE_KEY_MARKER", @"(?i)-----BEGIN\s+[A-Z\s]+PRIVATE\s+KEY-----" },
                 { "AUTH_QUERY_URL", @"(?i)https?://[^\s""'<>]+?(?:token|key|secret|password|auth)=[a-z0-9_\-\.]{6,}" }
             };
@@ -620,8 +620,28 @@ namespace LeeExcel
                     string destBasPath = Path.Combine(ScriptManager.ScriptsDir, targetFileName);
                     string destMetaPath = Path.Combine(ScriptManager.ScriptsDir, Path.GetFileNameWithoutExtension(targetFileName) + ".meta.json");
 
-                    // 生成全新的本地稳定 ID（包内 ID 绝不覆盖本地已有宏）
+                    // 对导入宏源码执行敏感内容与 VBA 风险等级静态扫描
+                    string codeTextNoBom = Encoding.UTF8.GetString(codeBytes).TrimStart('\uFEFF');
+                    var sensWarnings = ScanSensitiveContent(codeTextNoBom, entry.description, entry.parameterDefs, entry.displayName);
+                    if (sensWarnings != null && sensWarnings.Count > 0)
+                    {
+                        res.warnings.AddRange(sensWarnings);
+                    }
+                    var vbaRisk = VbaRiskScanner.Analyze(codeTextNoBom, "");
+                    if (vbaRisk != null && vbaRisk.RiskLevel == VbaRiskLevel.L2)
+                    {
+                        res.warnings.Add(new SensitiveScanWarning
+                        {
+                            macroDisplayName = entry.displayName ?? "",
+                            fieldName = "code",
+                            matchedPattern = "VBA_L2_HIGH_RISK",
+                            snippet = vbaRisk.TargetDetail ?? "高危不可逆宏操作"
+                        });
+                    }
+
+                    // 生成全新的本地稳定 ID（包内 ID 绝不覆盖本地已有宏），使用无 BOM 正文哈希与 ScriptManager/VbaRunner 保持一致
                     string newId = Guid.NewGuid().ToString("N");
+                    string textCodeHash = VbaRunner.ComputeSha256(codeTextNoBom);
 
                     var meta = new Dictionary<string, object>
                     {
@@ -633,7 +653,7 @@ namespace LeeExcel
                         { "sourceType", "package_import" },
                         { "originalFileName", Path.GetFileName(entry.packageRelativePath) },
                         { "encoding", "UTF-8" },
-                        { "originalCodeHash", entry.sha256 },
+                        { "originalCodeHash", textCodeHash },
                         { "entryPoint", entry.entryPoint ?? "" },
                         { "createdAt", DateTime.Now.ToString("yyyy-MM-dd HH:mm") },
                         { "updatedAt", DateTime.Now.ToString("yyyy-MM-dd HH:mm") },
@@ -649,7 +669,14 @@ namespace LeeExcel
                     }
 
                     importPlans.Add(new Tuple<string, byte[], Dictionary<string, object>, string>(
-                        destBasPath, codeBytes, meta, targetDispName));
+                        destBasPath, codeBytes, meta, entry.displayName ?? targetDispName));
+                }
+
+                if (res.warnings != null && res.warnings.Count > 0 && !p.ignoreWarnings)
+                {
+                    res.ok = false;
+                    res.error = string.Format("宏包导入检出 {0} 项高危 VBA 或潜在敏感信息告警，默认阻断导入；请核查风险后显式勾选忽略告警再导入。", res.warnings.Count);
+                    return res;
                 }
 
                 // 4. 原子化写入宏库（失败时自动回滚清理本次新增文件，绝不污染存量宏）
@@ -767,9 +794,9 @@ namespace LeeExcel
                     throw new InvalidOperationException("宏包为空 (条目数为 0)。");
                 }
 
-                if (archive.Entries.Count > MaxEntries)
+                if (archive.Entries.Count > MaxEntries + 1)
                 {
-                    throw new InvalidOperationException(string.Format("宏包条目数 ({0}) 超过系统上限 ({1})。", archive.Entries.Count, MaxEntries));
+                    throw new InvalidOperationException(string.Format("宏包条目数 ({0}) 超过系统上限 ({1} 宏 + 1 manifest)。", archive.Entries.Count, MaxEntries));
                 }
 
                 // 第一阶段：包结构与安全性完整预检
@@ -845,20 +872,48 @@ namespace LeeExcel
                     throw new InvalidOperationException("宏包缺少核心描述文件 manifest.json，无法识别。");
                 }
 
-                // 第二阶段：安全解压至隔离临时目录
+                // 第二阶段：安全流式解压至隔离临时目录（不信任可伪造的 ZIP Header，实时按真实解压字节数硬限流防 Zip Bomb）
+                long actualTotalBytes = 0;
+                byte[] copyBuffer = new byte[8192];
                 foreach (var entry in archive.Entries)
                 {
-                    string destPath = Path.Combine(targetExtractDir, entry.FullName);
+                    string normalizedName = entry.FullName.Replace('\\', '/');
+                    long singleLimit = string.Equals(normalizedName, "manifest.json", StringComparison.OrdinalIgnoreCase)
+                        ? MaxManifestBytes
+                        : MaxSingleFileBytes;
+                    string destPath = Path.GetFullPath(Path.Combine(targetExtractDir, entry.FullName));
                     string destDir = Path.GetDirectoryName(destPath);
                     if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir))
                     {
                         Directory.CreateDirectory(destDir);
                     }
 
+                    long actualEntryBytes = 0;
                     using (var eStream = entry.Open())
                     using (var fStream = new FileStream(destPath, FileMode.CreateNew, FileAccess.Write))
                     {
-                        eStream.CopyTo(fStream);
+                        int bytesRead;
+                        while ((bytesRead = eStream.Read(copyBuffer, 0, copyBuffer.Length)) > 0)
+                        {
+                            actualEntryBytes += bytesRead;
+                            actualTotalBytes += bytesRead;
+                            if (actualEntryBytes > singleLimit)
+                            {
+                                throw new InvalidOperationException(string.Format("条目 [{0}] 实际解压字节数超过单文件上限，已安全中止防 Zip Bomb。", normalizedName));
+                            }
+                            if (actualTotalBytes > MaxTotalUncompressedBytes)
+                            {
+                                throw new InvalidOperationException("宏包实际总解压大小超过系统上限，已安全中止防 Zip Bomb。");
+                            }
+                            if (actualEntryBytes > 1024)
+                            {
+                                if (entry.CompressedLength == 0 || ((double)actualEntryBytes / entry.CompressedLength) > MaxCompressionRatio)
+                                {
+                                    throw new InvalidOperationException(string.Format("条目 [{0}] 实际压缩比异常过高，疑似压缩炸弹，已安全中止。", normalizedName));
+                                }
+                            }
+                            fStream.Write(copyBuffer, 0, bytesRead);
+                        }
                     }
                 }
             }

@@ -136,6 +136,7 @@ namespace LeeExcel
     {
         public bool ok { get; set; }
         public string action { get; set; }
+        public string rpcId { get; set; }
         public string requestId { get; set; }
         public string message { get; set; }
         public string metaSaveError { get; set; }
@@ -145,6 +146,54 @@ namespace LeeExcel
 
     public class NativeBridge
     {
+        private static readonly object _approvedDirsLock = new object();
+        private static readonly HashSet<string> _approvedOutputDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        public static void RegisterApprovedOutputDir(string dirPath)
+        {
+            if (string.IsNullOrWhiteSpace(dirPath)) return;
+            try
+            {
+                string trimmed = dirPath.Trim();
+                if (trimmed.StartsWith(@"\\")) return;
+                string full = Path.GetFullPath(trimmed).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (string.IsNullOrEmpty(full)) return;
+                lock (_approvedDirsLock)
+                {
+                    _approvedOutputDirs.Add(full);
+                }
+            }
+            catch { }
+        }
+
+        private static bool IsApprovedOutputDir(string dirPath)
+        {
+            if (string.IsNullOrWhiteSpace(dirPath)) return false;
+            try
+            {
+                string trimmed = dirPath.Trim();
+                if (trimmed.StartsWith(@"\\")) return false;
+                Uri u;
+                if (Uri.TryCreate(trimmed, UriKind.Absolute, out u) && u.IsUnc) return false;
+                string full = Path.GetFullPath(trimmed).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                lock (_approvedDirsLock)
+                {
+                    return _approvedOutputDirs.Contains(full);
+                }
+            }
+            catch { return false; }
+        }
+
+        private static string ExtractNestedJsonObject(string jsonString, string fieldName)
+        {
+            if (string.IsNullOrEmpty(jsonString) || string.IsNullOrEmpty(fieldName)) return null;
+            var root = SimpleJson.ParseFlatObject(jsonString);
+            if (root != null && root.ContainsKey(fieldName) && !string.IsNullOrWhiteSpace(root[fieldName]))
+            {
+                return root[fieldName].Trim();
+            }
+            return null;
+        }
         private sealed class NativeWindowOwner : System.Windows.Forms.IWin32Window
         {
             public IntPtr Handle { get; private set; }
@@ -179,11 +228,13 @@ namespace LeeExcel
         public static string Dispatch(string jsonString, dynamic app)
         {
             string requestId = null;
+            string rpcId = null;
             try
             {
                 var req = SimpleJson.ParseFlatObject(jsonString);
                 string action = req.ContainsKey("action") ? req["action"] : "";
                 if (req.ContainsKey("requestId")) requestId = req["requestId"];
+                if (req.ContainsKey("rpcId")) rpcId = req["rpcId"];
 
                 BridgeResponse resp;
                 switch (action)
@@ -402,6 +453,7 @@ namespace LeeExcel
                 if (resp != null)
                 {
                     resp.requestId = requestId;
+                    resp.rpcId = rpcId;
                 }
                 return SimpleJson.Serialize(resp);
             }
@@ -410,6 +462,7 @@ namespace LeeExcel
                 return SimpleJson.Serialize(new BridgeResponse
                 {
                     ok = false,
+                    rpcId = rpcId,
                     requestId = requestId,
                     error = "Bridge异常: " + ex.Message
                 });
@@ -947,6 +1000,15 @@ namespace LeeExcel
 
             string prompt = req.ContainsKey("prompt") ? req["prompt"] : "手动创建快照";
             var snap = SnapshotManager.CreateSnapshot(wb, prompt, "");
+            if (snap == null)
+            {
+                return new BridgeResponse
+                {
+                    ok = false,
+                    action = "create_snapshot",
+                    error = "物理快照创建失败，请检查磁盘空间与目标工作簿写入权限。"
+                };
+            }
             return new BridgeResponse
             {
                 ok = true,
@@ -972,11 +1034,20 @@ namespace LeeExcel
             }
 
             string snapId = req.ContainsKey("snapshotId") ? req["snapshotId"] : "";
+            string wbNameBeforeRestore = "";
+            try { wbNameBeforeRestore = (string)wb.Name; } catch { }
             string err;
             bool ok = SnapshotManager.RestoreSnapshot(app, wb, snapId, out err);
             if (ok)
             {
-                try { VbaRunner.UnlockWorkbook((string)wb.Name); } catch { }
+                if (!string.IsNullOrEmpty(wbNameBeforeRestore))
+                {
+                    try { VbaRunner.UnlockWorkbook(wbNameBeforeRestore); } catch { }
+                }
+                if (!string.IsNullOrEmpty(targetName) && !string.Equals(targetName, wbNameBeforeRestore, StringComparison.OrdinalIgnoreCase))
+                {
+                    try { VbaRunner.UnlockWorkbook(targetName); } catch { }
+                }
             }
             return new BridgeResponse
             {
@@ -1727,6 +1798,11 @@ namespace LeeExcel
                 expectedFingerprint,
                 includeMetadataCols);
 
+            if (execRes != null && execRes.ok && !string.IsNullOrEmpty(execRes.outputFilePath))
+            {
+                try { RegisterApprovedOutputDir(Path.GetDirectoryName(execRes.outputFilePath)); } catch { }
+            }
+
             return new BridgeResponse
             {
                 ok = execRes.ok,
@@ -2087,14 +2163,16 @@ namespace LeeExcel
         private static BridgeResponse HandleOpenOutputFolder(Dictionary<string, string> req)
         {
             string jobId = req.ContainsKey("jobId") ? req["jobId"].Trim() : "";
-            string outputDir = req.ContainsKey("outputDir") ? req["outputDir"].Trim() : null;
+            string requestedDir = req.ContainsKey("outputDir") ? req["outputDir"].Trim() : null;
+            string trustedDir = null;
 
-            if (string.IsNullOrEmpty(outputDir) && !string.IsNullOrEmpty(jobId))
+            // 1. 优先从宿主权威登记的批量任务按 jobId 解析输出目录
+            if (!string.IsNullOrEmpty(jobId))
             {
                 var locked = BatchRunnerService.GetLockedJob(jobId);
                 if (locked != null && !string.IsNullOrEmpty(locked.outputDir))
                 {
-                    outputDir = locked.outputDir;
+                    trustedDir = locked.outputDir;
                 }
                 else
                 {
@@ -2105,7 +2183,7 @@ namespace LeeExcel
                         {
                             if (!string.IsNullOrEmpty(f.finalOutputPath))
                             {
-                                outputDir = Path.GetDirectoryName(f.finalOutputPath);
+                                trustedDir = Path.GetDirectoryName(f.finalOutputPath);
                                 break;
                             }
                         }
@@ -2113,26 +2191,52 @@ namespace LeeExcel
                 }
             }
 
-            if (string.IsNullOrEmpty(outputDir) || !Directory.Exists(outputDir))
+            // 2. 若未按 jobId 解析到，仅允许打开宿主已显式登记过的本地输出目录（如多文件汇总输出目录），严禁任意路径或 UNC 路径
+            if (string.IsNullOrEmpty(trustedDir) && !string.IsNullOrEmpty(requestedDir))
+            {
+                if (IsApprovedOutputDir(requestedDir))
+                {
+                    trustedDir = Path.GetFullPath(requestedDir);
+                }
+            }
+
+            if (string.IsNullOrEmpty(trustedDir) || trustedDir.StartsWith(@"\\") || !Directory.Exists(trustedDir))
             {
                 return new BridgeResponse
                 {
                     ok = false,
                     action = "open_output_folder",
-                    error = "未找到本任务确认的有效输出目录: " + (outputDir ?? jobId)
+                    error = "未找到本任务确认的有效本地输出目录，系统拒绝打开未登记路径。"
                 };
             }
 
             try
             {
-                // 仅打开本次任务确认的输出目录，绝不接受外部任意可执行命令
-                System.Diagnostics.Process.Start("explorer.exe", "\"" + outputDir + "\"");
+                Uri checkUri;
+                if (Uri.TryCreate(trustedDir, UriKind.Absolute, out checkUri) && checkUri.IsUnc)
+                {
+                    return new BridgeResponse
+                    {
+                        ok = false,
+                        action = "open_output_folder",
+                        error = "安全策略禁止打开远程 UNC 路径。"
+                    };
+                }
+
+                // 仅打开本次任务确认的本地输出目录，使用 ProcessStartInfo 显式传参
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = "\"" + trustedDir + "\"",
+                    UseShellExecute = false
+                };
+                System.Diagnostics.Process.Start(psi);
                 return new BridgeResponse
                 {
                     ok = true,
                     action = "open_output_folder",
-                    data = outputDir,
-                    message = "已打开输出目录: " + outputDir
+                    data = trustedDir,
+                    message = "已打开输出目录: " + trustedDir
                 };
             }
             catch (Exception ex)
@@ -2150,23 +2254,62 @@ namespace LeeExcel
         {
             try
             {
+                string defaultFilter = "Excel 工作簿 (*.xlsx;*.xlsm;*.xlsb;*.xls)|*.xlsx;*.xlsm;*.xlsb;*.xls";
+                string reqFilter = req != null && req.ContainsKey("filter") ? req["filter"] : null;
+                string effectiveFilter = defaultFilter;
+                if (!string.IsNullOrWhiteSpace(reqFilter))
+                {
+                    string[] parts = reqFilter.Split('|');
+                    if (parts.Length >= 2 && parts.Length % 2 == 0)
+                    {
+                        effectiveFilter = reqFilter.Trim();
+                    }
+                }
+                string title = req != null && req.ContainsKey("title") && !string.IsNullOrWhiteSpace(req["title"])
+                    ? req["title"].Trim()
+                    : (effectiveFilter.IndexOf(".exmpack", StringComparison.OrdinalIgnoreCase) >= 0 ? "请选择 ExcelMind 宏包文件" : "请选择需要处理的文件");
+                bool multiselect = !(req != null && req.ContainsKey("multiselect") && string.Equals(req["multiselect"], "false", StringComparison.OrdinalIgnoreCase));
+
                 var selectedFiles = new List<string>();
-                Thread t = new Thread(() =>
+                Action showDialogAction = () =>
                 {
                     using (var ofd = new System.Windows.Forms.OpenFileDialog())
                     {
-                        ofd.Multiselect = true;
-                        ofd.Title = "请选择需要批量处理的 Excel 工作簿";
-                        ofd.Filter = "Excel 工作簿 (*.xlsx;*.xlsm;*.xlsb;*.xls)|*.xlsx;*.xlsm;*.xlsb;*.xls";
-                        if (ofd.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                        ofd.Multiselect = multiselect;
+                        ofd.Title = title;
+                        ofd.Filter = effectiveFilter;
+                        IntPtr ownerHandle = GetExcelWindowHandle(null);
+                        NativeWindowOwner owner = ownerHandle != IntPtr.Zero ? new NativeWindowOwner(ownerHandle) : null;
+                        if (ofd.ShowDialog(owner) == System.Windows.Forms.DialogResult.OK)
                         {
                             selectedFiles.AddRange(ofd.FileNames);
                         }
                     }
-                });
-                t.SetApartmentState(ApartmentState.STA);
-                t.Start();
-                t.Join();
+                };
+
+                if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+                {
+                    showDialogAction();
+                }
+                else
+                {
+                    Thread t = new Thread(() =>
+                    {
+                        using (var ofd = new System.Windows.Forms.OpenFileDialog())
+                        {
+                            ofd.Multiselect = multiselect;
+                            ofd.Title = title;
+                            ofd.Filter = effectiveFilter;
+                            if (ofd.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                            {
+                                selectedFiles.AddRange(ofd.FileNames);
+                            }
+                        }
+                    });
+                    t.SetApartmentState(ApartmentState.STA);
+                    t.Start();
+                    t.Join();
+                }
 
                 return new BridgeResponse
                 {
@@ -2191,21 +2334,41 @@ namespace LeeExcel
         {
             try
             {
+                string description = req != null && req.ContainsKey("description") && !string.IsNullOrWhiteSpace(req["description"])
+                    ? req["description"].Trim()
+                    : "请选择批量处理输出目录（将生成带递增序号的独立输出文件）";
                 string selectedPath = "";
-                Thread t = new Thread(() =>
+
+                if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
                 {
+                    IntPtr ownerHandle = GetExcelWindowHandle(null);
+                    NativeWindowOwner owner = ownerHandle != IntPtr.Zero ? new NativeWindowOwner(ownerHandle) : null;
                     using (var fbd = new System.Windows.Forms.FolderBrowserDialog())
                     {
-                        fbd.Description = "请选择批量处理输出目录（将生成带递增序号的独立输出文件）";
-                        if (fbd.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                        fbd.Description = description;
+                        if (fbd.ShowDialog(owner) == System.Windows.Forms.DialogResult.OK)
                         {
                             selectedPath = fbd.SelectedPath;
                         }
                     }
-                });
-                t.SetApartmentState(ApartmentState.STA);
-                t.Start();
-                t.Join();
+                }
+                else
+                {
+                    Thread t = new Thread(() =>
+                    {
+                        using (var fbd = new System.Windows.Forms.FolderBrowserDialog())
+                        {
+                            fbd.Description = description;
+                            if (fbd.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                            {
+                                selectedPath = fbd.SelectedPath;
+                            }
+                        }
+                    });
+                    t.SetApartmentState(ApartmentState.STA);
+                    t.Start();
+                    t.Join();
+                }
 
                 if (string.IsNullOrEmpty(selectedPath))
                 {
@@ -2245,10 +2408,10 @@ namespace LeeExcel
                 string filter = req != null && req.ContainsKey("filter") ? req["filter"] : "ExcelMind 宏包 (*.exmpack)|*.exmpack|所有文件 (*.*)|*.*";
                 string selectedPath = "";
 
-                IntPtr ownerHandle = GetExcelWindowHandle(null);
-                NativeWindowOwner owner = ownerHandle != IntPtr.Zero ? new NativeWindowOwner(ownerHandle) : null;
-                Thread t = new Thread(() =>
+                if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
                 {
+                    IntPtr ownerHandle = GetExcelWindowHandle(null);
+                    NativeWindowOwner owner = ownerHandle != IntPtr.Zero ? new NativeWindowOwner(ownerHandle) : null;
                     using (var sfd = new System.Windows.Forms.SaveFileDialog())
                     {
                         sfd.Title = title;
@@ -2261,10 +2424,28 @@ namespace LeeExcel
                             selectedPath = sfd.FileName;
                         }
                     }
-                });
-                t.SetApartmentState(ApartmentState.STA);
-                t.Start();
-                t.Join();
+                }
+                else
+                {
+                    Thread t = new Thread(() =>
+                    {
+                        using (var sfd = new System.Windows.Forms.SaveFileDialog())
+                        {
+                            sfd.Title = title;
+                            sfd.FileName = defaultName;
+                            sfd.Filter = filter;
+                            sfd.DefaultExt = "exmpack";
+                            sfd.AddExtension = true;
+                            if (sfd.ShowDialog((System.Windows.Forms.IWin32Window)null) == System.Windows.Forms.DialogResult.OK)
+                            {
+                                selectedPath = sfd.FileName;
+                            }
+                        }
+                    });
+                    t.SetApartmentState(ApartmentState.STA);
+                    t.Start();
+                    t.Join();
+                }
 
                 if (string.IsNullOrEmpty(selectedPath))
                 {
@@ -2360,17 +2541,8 @@ namespace LeeExcel
         {
             try
             {
-                WorkflowDefinition def = null;
-                int wfIdx = jsonString.IndexOf("\"workflow\":");
-                if (wfIdx >= 0)
-                {
-                    string sub = jsonString.Substring(wfIdx + 11).Trim();
-                    def = SimpleJson.Deserialize<WorkflowDefinition>(sub);
-                }
-                else
-                {
-                    def = SimpleJson.Deserialize<WorkflowDefinition>(jsonString);
-                }
+                string wfJson = ExtractNestedJsonObject(jsonString, "workflow") ?? jsonString;
+                WorkflowDefinition def = SimpleJson.Deserialize<WorkflowDefinition>(wfJson);
 
                 if (def == null)
                 {
@@ -2442,11 +2614,10 @@ namespace LeeExcel
 
                 if (def == null)
                 {
-                    int wfIdx = jsonString.IndexOf("\"workflow\":");
-                    if (wfIdx >= 0)
+                    string wfJson = ExtractNestedJsonObject(jsonString, "workflow");
+                    if (!string.IsNullOrEmpty(wfJson))
                     {
-                        string sub = jsonString.Substring(wfIdx + 11).Trim();
-                        def = SimpleJson.Deserialize<WorkflowDefinition>(sub);
+                        def = SimpleJson.Deserialize<WorkflowDefinition>(wfJson);
                     }
                 }
 
@@ -2536,17 +2707,8 @@ namespace LeeExcel
         {
             try
             {
-                QuickChartParams p = null;
-                int paramsIdx = jsonString.IndexOf("\"params\":");
-                if (paramsIdx >= 0)
-                {
-                    string sub = jsonString.Substring(paramsIdx + 9).Trim();
-                    p = SimpleJson.Deserialize<QuickChartParams>(sub);
-                }
-                else
-                {
-                    p = SimpleJson.Deserialize<QuickChartParams>(jsonString);
-                }
+                string targetJson = ExtractNestedJsonObject(jsonString, "params") ?? jsonString;
+                QuickChartParams p = SimpleJson.Deserialize<QuickChartParams>(targetJson);
 
                 if (p == null)
                 {
@@ -2583,17 +2745,8 @@ namespace LeeExcel
         {
             try
             {
-                ExternalDataPreviewParams p = null;
-                int paramsIdx = jsonString.IndexOf("\"params\":");
-                if (paramsIdx >= 0)
-                {
-                    string sub = jsonString.Substring(paramsIdx + 9).Trim();
-                    p = SimpleJson.Deserialize<ExternalDataPreviewParams>(sub);
-                }
-                else
-                {
-                    p = SimpleJson.Deserialize<ExternalDataPreviewParams>(jsonString);
-                }
+                string targetJson = ExtractNestedJsonObject(jsonString, "params") ?? jsonString;
+                ExternalDataPreviewParams p = SimpleJson.Deserialize<ExternalDataPreviewParams>(targetJson);
 
                 if (p == null)
                 {
@@ -2630,17 +2783,8 @@ namespace LeeExcel
         {
             try
             {
-                ExternalDataImportParams p = null;
-                int paramsIdx = jsonString.IndexOf("\"params\":");
-                if (paramsIdx >= 0)
-                {
-                    string sub = jsonString.Substring(paramsIdx + 9).Trim();
-                    p = SimpleJson.Deserialize<ExternalDataImportParams>(sub);
-                }
-                else
-                {
-                    p = SimpleJson.Deserialize<ExternalDataImportParams>(jsonString);
-                }
+                string targetJson = ExtractNestedJsonObject(jsonString, "params") ?? jsonString;
+                ExternalDataImportParams p = SimpleJson.Deserialize<ExternalDataImportParams>(targetJson);
 
                 if (p == null)
                 {
@@ -2703,14 +2847,17 @@ namespace LeeExcel
                 DataSourceConfigDto dto = null;
                 string secret = null;
 
-                int paramsIdx = jsonString.IndexOf("\"params\":");
-                string targetJson = paramsIdx >= 0 ? jsonString.Substring(paramsIdx + 9).Trim() : jsonString;
+                var rootFlat = SimpleJson.ParseFlatObject(jsonString);
+                string targetJson = ExtractNestedJsonObject(jsonString, "params") ?? jsonString;
 
                 dto = SimpleJson.Deserialize<DataSourceConfigDto>(targetJson);
-                var flat = SimpleJson.ParseFlatObject(targetJson);
-                if (flat.ContainsKey("secret")) secret = flat["secret"];
-                else if (flat.ContainsKey("credential")) secret = flat["credential"];
-                else if (flat.ContainsKey("token")) secret = flat["token"];
+                var paramFlat = SimpleJson.ParseFlatObject(targetJson);
+                if (rootFlat.ContainsKey("secret") && !string.IsNullOrEmpty(rootFlat["secret"])) secret = rootFlat["secret"];
+                else if (rootFlat.ContainsKey("credential") && !string.IsNullOrEmpty(rootFlat["credential"])) secret = rootFlat["credential"];
+                else if (rootFlat.ContainsKey("token") && !string.IsNullOrEmpty(rootFlat["token"])) secret = rootFlat["token"];
+                else if (paramFlat.ContainsKey("secret")) secret = paramFlat["secret"];
+                else if (paramFlat.ContainsKey("credential")) secret = paramFlat["credential"];
+                else if (paramFlat.ContainsKey("token")) secret = paramFlat["token"];
 
                 if (dto == null)
                 {
@@ -2746,23 +2893,8 @@ namespace LeeExcel
         {
             try
             {
-                MacroPackageExportParams p = null;
-                var flat = SimpleJson.ParseFlatObject(jsonString);
-                string targetJson = jsonString;
-                if (flat.ContainsKey("params") && !string.IsNullOrEmpty(flat["params"]))
-                {
-                    targetJson = flat["params"].Trim();
-                }
-                else
-                {
-                    int paramsIdx = jsonString.IndexOf("\"params\":");
-                    if (paramsIdx >= 0)
-                    {
-                        targetJson = jsonString.Substring(paramsIdx + 9).Trim();
-                    }
-                }
-
-                p = SimpleJson.Deserialize<MacroPackageExportParams>(targetJson);
+                string targetJson = ExtractNestedJsonObject(jsonString, "params") ?? jsonString;
+                MacroPackageExportParams p = SimpleJson.Deserialize<MacroPackageExportParams>(targetJson);
 
                 if (p == null)
                 {
@@ -2805,11 +2937,10 @@ namespace LeeExcel
                 else if (flat.ContainsKey("filePath")) packageFilePath = flat["filePath"];
                 else if (flat.ContainsKey("path")) packageFilePath = flat["path"];
 
-                int paramsIdx = jsonString.IndexOf("\"params\":");
-                if (paramsIdx >= 0)
+                string paramsJson = ExtractNestedJsonObject(jsonString, "params");
+                if (!string.IsNullOrEmpty(paramsJson))
                 {
-                    string sub = jsonString.Substring(paramsIdx + 9).Trim();
-                    var pFlat = SimpleJson.ParseFlatObject(sub);
+                    var pFlat = SimpleJson.ParseFlatObject(paramsJson);
                     if (pFlat.ContainsKey("packageFilePath")) packageFilePath = pFlat["packageFilePath"];
                     else if (pFlat.ContainsKey("filePath")) packageFilePath = pFlat["filePath"];
                     else if (pFlat.ContainsKey("path")) packageFilePath = pFlat["path"];
@@ -2840,23 +2971,8 @@ namespace LeeExcel
         {
             try
             {
-                MacroPackageImportParams p = null;
-                var flat = SimpleJson.ParseFlatObject(jsonString);
-                string targetJson = jsonString;
-                if (flat.ContainsKey("params") && !string.IsNullOrEmpty(flat["params"]))
-                {
-                    targetJson = flat["params"].Trim();
-                }
-                else
-                {
-                    int paramsIdx = jsonString.IndexOf("\"params\":");
-                    if (paramsIdx >= 0)
-                    {
-                        targetJson = jsonString.Substring(paramsIdx + 9).Trim();
-                    }
-                }
-
-                p = SimpleJson.Deserialize<MacroPackageImportParams>(targetJson);
+                string targetJson = ExtractNestedJsonObject(jsonString, "params") ?? jsonString;
+                MacroPackageImportParams p = SimpleJson.Deserialize<MacroPackageImportParams>(targetJson);
 
                 if (p == null)
                 {
@@ -2896,11 +3012,14 @@ namespace LeeExcel
                 string customLogs = null;
                 if (!string.IsNullOrEmpty(jsonString))
                 {
-                    int paramsIdx = jsonString.IndexOf("\"params\":");
-                    if (paramsIdx >= 0)
+                    var rootFlat = SimpleJson.ParseFlatObject(jsonString);
+                    if (rootFlat.ContainsKey("customLogContent")) customLogs = rootFlat["customLogContent"];
+                    else if (rootFlat.ContainsKey("logs")) customLogs = rootFlat["logs"];
+
+                    string paramsJson = ExtractNestedJsonObject(jsonString, "params");
+                    if (!string.IsNullOrEmpty(paramsJson))
                     {
-                        string sub = jsonString.Substring(paramsIdx + 9).Trim();
-                        var pFlat = SimpleJson.ParseFlatObject(sub);
+                        var pFlat = SimpleJson.ParseFlatObject(paramsJson);
                         if (pFlat.ContainsKey("customLogContent")) customLogs = pFlat["customLogContent"];
                         else if (pFlat.ContainsKey("logs")) customLogs = pFlat["logs"];
                     }
@@ -2944,11 +3063,10 @@ namespace LeeExcel
                     if (rootObj.ContainsKey("customLogContent")) customLogs = rootObj["customLogContent"];
                     else if (rootObj.ContainsKey("logs")) customLogs = rootObj["logs"];
 
-                    int paramsIdx = jsonString.IndexOf("\"params\":");
-                    if (paramsIdx >= 0)
+                    string paramsJson = ExtractNestedJsonObject(jsonString, "params");
+                    if (!string.IsNullOrEmpty(paramsJson))
                     {
-                        string sub = jsonString.Substring(paramsIdx + 9).Trim();
-                        var pFlat = SimpleJson.ParseFlatObject(sub);
+                        var pFlat = SimpleJson.ParseFlatObject(paramsJson);
                         if (pFlat.ContainsKey("targetZipPath")) targetZipPath = pFlat["targetZipPath"];
                         else if (pFlat.ContainsKey("filePath")) targetZipPath = pFlat["filePath"];
                         else if (pFlat.ContainsKey("outputPath")) targetZipPath = pFlat["outputPath"];
@@ -2969,13 +3087,13 @@ namespace LeeExcel
                 }
 
                 // 若未传入路径，调起绑定 Excel 主窗口的原生另存为对话框。
-                // 必须使用 owner，否则对话框可能隐藏在 Excel 后方，表现为“正在打包”假死。
+                // 仅在当前线程本身为 STA 时绑定主窗口 owner，禁止跨线程传主窗口 owner 并 Join 引发 Win32 消息死锁。
                 if (string.IsNullOrEmpty(targetZipPath))
                 {
-                    IntPtr ownerHandle = GetExcelWindowHandle(app);
-                    NativeWindowOwner owner = ownerHandle != IntPtr.Zero ? new NativeWindowOwner(ownerHandle) : null;
-                    Thread t = new Thread(() =>
+                    if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
                     {
+                        IntPtr ownerHandle = GetExcelWindowHandle(app);
+                        NativeWindowOwner owner = ownerHandle != IntPtr.Zero ? new NativeWindowOwner(ownerHandle) : null;
                         using (var sfd = new System.Windows.Forms.SaveFileDialog())
                         {
                             sfd.Title = "选择脱敏诊断包保存路径";
@@ -2988,10 +3106,28 @@ namespace LeeExcel
                                 targetZipPath = sfd.FileName;
                             }
                         }
-                    });
-                    t.SetApartmentState(ApartmentState.STA);
-                    t.Start();
-                    t.Join();
+                    }
+                    else
+                    {
+                        Thread t = new Thread(() =>
+                        {
+                            using (var sfd = new System.Windows.Forms.SaveFileDialog())
+                            {
+                                sfd.Title = "选择脱敏诊断包保存路径";
+                                sfd.FileName = string.Format("ExcelMindAI_Diagnostics_{0}.zip", DateTime.Now.ToString("yyyyMMdd_HHmmss"));
+                                sfd.Filter = "ZIP 压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*";
+                                sfd.DefaultExt = "zip";
+                                sfd.AddExtension = true;
+                                if (sfd.ShowDialog((System.Windows.Forms.IWin32Window)null) == System.Windows.Forms.DialogResult.OK)
+                                {
+                                    targetZipPath = sfd.FileName;
+                                }
+                            }
+                        });
+                        t.SetApartmentState(ApartmentState.STA);
+                        t.Start();
+                        t.Join();
+                    }
 
                     if (string.IsNullOrEmpty(targetZipPath))
                     {

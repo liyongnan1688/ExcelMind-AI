@@ -172,23 +172,36 @@ Write-Host "[5/6] 正在处理应用文件安装/升级与版本管理..." -Fore
 $installMode = "InPlace" # InPlace, FreshInstall, IdempotentReinstall, Upgrade
 $backupDir = $null
 
-if (![string]::IsNullOrEmpty($TargetInstallDir) -and ($TargetInstallDir -ne $releaseDir)) {
-    if (!(Test-Path $TargetInstallDir)) {
+$normalizedReleaseDir = [System.IO.Path]::GetFullPath($releaseDir).TrimEnd('\', '/')
+$normalizedTargetDir = if (![string]::IsNullOrEmpty($TargetInstallDir)) { [System.IO.Path]::GetFullPath($TargetInstallDir).TrimEnd('\', '/') } else { "" }
+
+if (![string]::IsNullOrEmpty($normalizedTargetDir) -and (-not [string]::Equals($normalizedTargetDir, $normalizedReleaseDir, [System.StringComparison]::OrdinalIgnoreCase))) {
+    if (!(Test-Path -LiteralPath $TargetInstallDir)) {
         $installMode = "FreshInstall"
         Write-Host "      安装模式: 首次安装 -> $TargetInstallDir" -ForegroundColor Cyan
         if (!$DryRun) {
             New-Item -ItemType Directory -Path $TargetInstallDir -Force | Out-Null
         }
     } else {
-        # 目标已存在，比对主 DLL 哈希判断是否重复安装或升级
+        # 目标已存在，比对主 DLL 与前端 dist\index.html 哈希判断是否重复安装或升级
         $srcDll = Join-Path $releaseDir "LeeExcel.dll"
         $dstDll = Join-Path $TargetInstallDir "LeeExcel.dll"
+        $srcUi = Join-Path $releaseDir "dist\index.html"
+        $dstUi = Join-Path $TargetInstallDir "dist\index.html"
         
         $needUpgrade = $true
-        if ((Test-Path $srcDll) -and (Test-Path $dstDll)) {
-            $srcHash = (Get-FileHash -Path $srcDll -Algorithm SHA256).Hash
-            $dstHash = (Get-FileHash -Path $dstDll -Algorithm SHA256).Hash
-            if ($srcHash -eq $dstHash) {
+        if ((Test-Path -LiteralPath $srcDll) -and (Test-Path -LiteralPath $dstDll)) {
+            $srcHash = (Get-FileHash -LiteralPath $srcDll -Algorithm SHA256).Hash
+            $dstHash = (Get-FileHash -LiteralPath $dstDll -Algorithm SHA256).Hash
+            $uiSame = $true
+            if (Test-Path -LiteralPath $srcUi) {
+                if (!(Test-Path -LiteralPath $dstUi)) {
+                    $uiSame = $false
+                } else {
+                    $uiSame = ((Get-FileHash -LiteralPath $srcUi -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $dstUi -Algorithm SHA256).Hash)
+                }
+            }
+            if (($srcHash -eq $dstHash) -and $uiSame) {
                 $needUpgrade = $false
             }
         }
@@ -220,9 +233,9 @@ if (![string]::IsNullOrEmpty($TargetInstallDir) -and ($TargetInstallDir -ne $rel
                 $completedSteps += "创建旧版本应用文件安全备份: $upgradeBackupDir"
             }
 
-            # 复制新文件到目标目录
-            Get-ChildItem -Path $releaseDir -Exclude "scripts","core","tests",".artifacts" | ForEach-Object {
-                Copy-Item -Path $_.FullName -Destination $TargetInstallDir -Recurse -Force
+            # 复制新文件到目标目录（保留 core 目录以确保目标目录中的 .bat 入口均可正常运行）
+            Get-ChildItem -LiteralPath $releaseDir -Exclude "scripts","tests",".artifacts" | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination $TargetInstallDir -Recurse -Force
             }
             $completedSteps += "复制新版应用文件至安装目标目录"
             Write-Host "      应用文件安装/升级完成，等待注册表校验..." -ForegroundColor Green
@@ -259,27 +272,41 @@ if (![string]::IsNullOrEmpty($TargetInstallDir) -and ($TargetInstallDir -ne $rel
 Write-Host "[6/6] 正在向 Excel 注册自启动加载项..." -ForegroundColor Yellow
 
 function Find-ExcelPath {
-    $reg = (Get-ItemProperty "HKLM:\Software\Microsoft\Windows\CurrentVersion\App Paths\excel.exe" -ErrorAction SilentlyContinue).'(default)'
-    if (![string]::IsNullOrEmpty($reg) -and (Test-Path $reg)) { return $reg }
-    
-    $commonPaths = @(
-        "C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE",
-        "C:\Program Files (x86)\Microsoft Office\root\Office16\EXCEL.EXE",
-        "C:\Program Files\Microsoft Office\Office16\EXCEL.EXE",
-        "C:\Program Files (x86)\Microsoft Office\Office16\EXCEL.EXE",
-        "C:\Program Files\Microsoft Office\Office15\EXCEL.EXE",
-        "C:\Program Files (x86)\Microsoft Office\Office15\EXCEL.EXE",
-        "C:\Program Files\Microsoft Office\Office14\EXCEL.EXE",
-        "C:\Program Files (x86)\Microsoft Office\Office14\EXCEL.EXE"
+    $regKeys = @(
+        "HKLM:\Software\Microsoft\Windows\CurrentVersion\App Paths\excel.exe",
+        "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\excel.exe",
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\excel.exe"
     )
+    foreach ($rk in $regKeys) {
+        $reg = (Get-ItemProperty -LiteralPath $rk -ErrorAction SilentlyContinue).'(default)'
+        if (![string]::IsNullOrWhiteSpace($reg)) {
+            $cleanReg = $reg.Trim().Trim('"')
+            if (Test-Path -LiteralPath $cleanReg) { return $cleanReg }
+        }
+    }
+
+    $pf64 = $env:ProgramFiles
+    $pf86 = ${env:ProgramFiles(x86)}
+    $commonPaths = @()
+    foreach ($pf in @($pf64, $pf86)) {
+        if ([string]::IsNullOrWhiteSpace($pf)) { continue }
+        $commonPaths += @(
+            (Join-Path $pf "Microsoft Office\root\Office16\EXCEL.EXE"),
+            (Join-Path $pf "Microsoft Office\Office16\EXCEL.EXE"),
+            (Join-Path $pf "Microsoft Office\Office15\EXCEL.EXE"),
+            (Join-Path $pf "Microsoft Office\Office14\EXCEL.EXE")
+        )
+    }
     foreach ($p in $commonPaths) {
-        if (Test-Path $p) { return $p }
+        if (Test-Path -LiteralPath $p) { return $p }
     }
     return $null
 }
 
 function Get-ExeBitness($filePath) {
-    if (![string]::IsNullOrEmpty($filePath) -and (Test-Path $filePath)) {
+    if (![string]::IsNullOrEmpty($filePath) -and (Test-Path -LiteralPath $filePath)) {
+        $stream = $null
+        $reader = $null
         try {
             $stream = [System.IO.File]::OpenRead($filePath)
             $reader = New-Object System.IO.BinaryReader($stream)
@@ -291,19 +318,21 @@ function Get-ExeBitness($filePath) {
                 $peSig = $reader.ReadUInt32()
                 if ($peSig -eq 0x00004550) {
                     $machine = $reader.ReadUInt16()
-                    $stream.Dispose()
                     if ($machine -eq 0x014c) { return 32 }
                     if ($machine -eq 0x8664) { return 64 }
                 }
             }
-            $stream.Dispose()
         } catch { }
+        finally {
+            if ($reader -ne $null) { try { $reader.Dispose() } catch { } }
+            if ($stream -ne $null) { try { $stream.Dispose() } catch { } }
+        }
     }
     if ([Environment]::Is64BitOperatingSystem) { return 64 } else { return 32 }
 }
 
 $excelPath = Find-ExcelPath
-$bitness = 64
+$bitness = if ([Environment]::Is64BitOperatingSystem) { 64 } else { 32 }
 if (![string]::IsNullOrEmpty($excelPath)) {
     $bitness = Get-ExeBitness $excelPath
     Write-Host "      识别到本机 Excel: $excelPath ($bitness 位)" -ForegroundColor DarkGray
@@ -318,7 +347,7 @@ $targetXll = if ($bitness -eq 32) {
     Join-Path $finalTargetDir "LeeExcel64.xll"
 }
 
-if (!$DryRun -and !(Test-Path $targetXll)) {
+if (!$DryRun -and !(Test-Path -LiteralPath $targetXll)) {
     Write-Host "      [错误] 目标加载项文件不存在: $targetXll" -ForegroundColor Red
     exit 1
 }

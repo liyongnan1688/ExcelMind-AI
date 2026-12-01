@@ -343,6 +343,27 @@ namespace LeeExcel
                 return false;
             }
 
+            if (!string.IsNullOrEmpty(targetUri.UserInfo))
+            {
+                reason = "安全阻断：禁止 URL 包含内嵌认证信息 (user:pass@host)";
+                return false;
+            }
+
+            string decodedRawUrl = Uri.UnescapeDataString(targetUrl);
+            if (decodedRawUrl.IndexOf("/../", StringComparison.Ordinal) >= 0 ||
+                decodedRawUrl.IndexOf("\\..\\", StringComparison.Ordinal) >= 0 ||
+                decodedRawUrl.EndsWith("/..", StringComparison.Ordinal))
+            {
+                reason = "安全阻断：检测到非法路径穿越片段 (..)";
+                return false;
+            }
+
+            if (IsCloudMetadataHost(targetUri.Host))
+            {
+                reason = "安全阻断：严禁访问云元数据或敏感保留地址";
+                return false;
+            }
+
             // 检查私有 / 回环地址
             bool isPrivateOrLoopback = IsPrivateOrLoopbackAddress(targetUri.Host);
 
@@ -362,19 +383,14 @@ namespace LeeExcel
                 string cleanRule = rule.Trim();
 
                 Uri ruleUri;
+                // 先检查是否缺少协议前缀，避免 Uri.TryCreate 将 host:port（如 localhost:8080）误解析为 Scheme="localhost"
+                if (!cleanRule.Contains("://"))
+                {
+                    cleanRule = targetUri.Scheme + "://" + cleanRule;
+                }
                 if (!Uri.TryCreate(cleanRule, UriKind.Absolute, out ruleUri))
                 {
-                    // 允许 rule 是 host:port 形式
-                    if (!cleanRule.Contains("://"))
-                    {
-                        cleanRule = targetUri.Scheme + "://" + cleanRule;
-                        if (!Uri.TryCreate(cleanRule, UriKind.Absolute, out ruleUri))
-                            continue;
-                    }
-                    else
-                    {
-                        continue;
-                    }
+                    continue;
                 }
 
                 // 1. 协议比对
@@ -391,8 +407,8 @@ namespace LeeExcel
                     continue;
 
                 // 4. 路径白名单分段严格边界比对 (杜绝 /api/data 误放行 /api/data_evil 或 /api/data-leak)
-                string rulePath = ruleUri.AbsolutePath ?? "/";
-                string targetPath = targetUri.AbsolutePath ?? "/";
+                string rulePath = Uri.UnescapeDataString(ruleUri.AbsolutePath ?? "/");
+                string targetPath = Uri.UnescapeDataString(targetUri.AbsolutePath ?? "/");
 
                 if (rulePath.Length > 1 && rulePath.EndsWith("/")) rulePath = rulePath.TrimEnd('/');
                 if (targetPath.Length > 1 && targetPath.EndsWith("/")) targetPath = targetPath.TrimEnd('/');
@@ -413,34 +429,112 @@ namespace LeeExcel
             return false;
         }
 
+        private static bool IsCloudMetadataHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return true;
+            string h = host.Trim().Trim('[', ']').ToLowerInvariant();
+            if (h == "169.254.169.254" || h == "169.254.170.2" || h == "fd00:ec2::254" ||
+                h == "metadata.google.internal" || h == "metadata")
+            {
+                return true;
+            }
+            IPAddress ip;
+            if (IPAddress.TryParse(h, out ip))
+            {
+                if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+                string ipStr = ip.ToString();
+                if (ipStr == "169.254.169.254" || ipStr == "169.254.170.2") return true;
+            }
+            return false;
+        }
+
+        private static bool IsPrivateOrLoopbackIPAddress(IPAddress ip)
+        {
+            if (ip == null) return false;
+            if (ip.IsIPv4MappedToIPv6)
+            {
+                ip = ip.MapToIPv4();
+            }
+            if (IPAddress.IsLoopback(ip)) return true;
+            if (IPAddress.Any.Equals(ip) || IPAddress.IPv6Any.Equals(ip)) return true;
+
+            byte[] bytes = ip.GetAddressBytes();
+            if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                // 0.0.0.0/8
+                if (bytes[0] == 0) return true;
+                // 10.0.0.0/8
+                if (bytes[0] == 10) return true;
+                // 100.64.0.0/10 (CGNAT)
+                if (bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127) return true;
+                // 127.0.0.0/8
+                if (bytes[0] == 127) return true;
+                // 169.254.0.0/16 (Link-local & Cloud metadata)
+                if (bytes[0] == 169 && bytes[1] == 254) return true;
+                // 172.16.0.0/12
+                if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) return true;
+                // 192.168.0.0/16
+                if (bytes[0] == 192 && bytes[1] == 168) return true;
+            }
+            else if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+            {
+                if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6Multicast) return true;
+                // fc00::/7 (Unique Local Address)
+                if ((bytes[0] & 0xFE) == 0xFC) return true;
+                // fe80::/10
+                if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80) return true;
+            }
+            return false;
+        }
+
         private static bool IsPrivateOrLoopbackAddress(string host)
         {
-            if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(host, "::1", StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrWhiteSpace(host)) return true;
+            string cleanHost = host.Trim().Trim('[', ']');
+            if (string.Equals(cleanHost, "localhost", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cleanHost, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cleanHost, "::1", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
 
             IPAddress ip;
-            if (IPAddress.TryParse(host, out ip))
+            if (IPAddress.TryParse(cleanHost, out ip))
             {
-                if (IPAddress.IsLoopback(ip)) return true;
-
-                byte[] bytes = ip.GetAddressBytes();
-                if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-                {
-                    // 10.0.0.0/8
-                    if (bytes[0] == 10) return true;
-                    // 172.16.0.0/12
-                    if (bytes[0] == 172 && (bytes[1] >= 16 && bytes[1] <= 31)) return true;
-                    // 192.168.0.0/16
-                    if (bytes[0] == 192 && bytes[1] == 168) return true;
-                    // 169.254.0.0/16
-                    if (bytes[0] == 169 && bytes[1] == 254) return true;
-                }
+                return IsPrivateOrLoopbackIPAddress(ip);
             }
             return false;
+        }
+
+        private static void ValidateDnsAgainstSsrf(Uri targetUri)
+        {
+            if (targetUri == null) return;
+            string cleanHost = targetUri.Host.Trim('[', ']');
+            IPAddress literalIp;
+            // 若目标本身是显式 IP 或 localhost，则已由白名单规则显式核验过（且云元数据 IP 已被无条件阻断）
+            if (IPAddress.TryParse(cleanHost, out literalIp) ||
+                string.Equals(cleanHost, "localhost", StringComparison.OrdinalIgnoreCase))
+            {
+                if (IsCloudMetadataHost(cleanHost))
+                {
+                    throw new InvalidOperationException("安全阻断: 严禁访问云元数据地址。");
+                }
+                return;
+            }
+
+            // 对域名执行 DNS 解析防重绑定：公网域名若解析至内网/回环/云元数据 IP 一律阻断
+            IPAddress[] resolved = Dns.GetHostAddresses(cleanHost);
+            if (resolved == null || resolved.Length == 0)
+            {
+                throw new InvalidOperationException("DNS 解析失败，无法解析目标主机: " + cleanHost);
+            }
+            foreach (var addr in resolved)
+            {
+                if (IsCloudMetadataHost(addr.ToString()) || IsPrivateOrLoopbackIPAddress(addr))
+                {
+                    throw new InvalidOperationException("安全阻断: 域名解析到受限内网或本地回环地址，已拦截潜在 SSRF / DNS Rebinding 风险。");
+                }
+            }
         }
 
         public static string SanitizeUrl(string url)
@@ -1018,22 +1112,23 @@ namespace LeeExcel
         {
             sanitizedUrlSummary = SanitizeUrl(options.url);
 
-            // 1. 白名单严格校验
+            // 1. 白名单严格校验 + DNS 解析防 SSRF 校验
             string whitelistReason;
             if (!ValidateUrlAgainstWhitelist(options.url, options.whitelistRules, out whitelistReason))
             {
                 throw new InvalidOperationException("安全阻断: " + whitelistReason);
             }
+            ValidateDnsAgainstSsrf(new Uri(options.url));
 
             // 2. 超时配置
             int timeoutSec = options.timeoutSeconds > 0 && options.timeoutSeconds <= 30 ? options.timeoutSeconds : 15;
 
-            // 3. 构建安全 HttpClientHandler
-            var handler = new HttpClientHandler
+            // 3. 构建安全 HttpClientHandler（禁用 Cookie 容器与自动重定向）
+            using (var handler = new HttpClientHandler
             {
-                AllowAutoRedirect = false // 默认不自动跟随重定向
-            };
-
+                AllowAutoRedirect = false,
+                UseCookies = false
+            })
             using (var client = new HttpClient(handler))
             {
                 client.Timeout = TimeSpan.FromSeconds(timeoutSec);
@@ -1061,104 +1156,116 @@ namespace LeeExcel
                 int redirectCount = 0;
                 HttpResponseMessage response = null;
 
-                while (true)
+                try
                 {
-                    try
+                    while (true)
                     {
-                        var req = new HttpRequestMessage(HttpMethod.Get, currentUrl);
-                        var task = client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
-                        if (!task.Wait(TimeSpan.FromSeconds(timeoutSec)))
+                        try
+                        {
+                            using (var req = new HttpRequestMessage(HttpMethod.Get, currentUrl))
+                            using (var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec)))
+                            {
+                                var task = client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+                                response = task.GetAwaiter().GetResult();
+                            }
+                        }
+                        catch (OperationCanceledException)
                         {
                             throw new TimeoutException(string.Format("HTTP GET 请求超时 ({0} 秒)。", timeoutSec));
                         }
-                        response = task.Result;
+                        catch (AggregateException ae)
+                        {
+                            Exception baseEx = ae.GetBaseException() ?? ae;
+                            throw new InvalidOperationException(string.Format("HTTP GET 请求失败 [{0}]: {1}", SanitizeUrl(currentUrl), baseEx.Message), baseEx);
+                        }
+                        catch (Exception ex)
+                        {
+                            throw new InvalidOperationException(string.Format("HTTP GET 请求失败 [{0}]: {1}", SanitizeUrl(currentUrl), ex.Message), ex);
+                        }
+
+                        // 检查重定向 (301, 302, 303, 307, 308)
+                        int statusCode = (int)response.StatusCode;
+                        if (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308)
+                        {
+                            Uri locUri = response.Headers.Location;
+                            response.Dispose();
+                            response = null;
+
+                            if (!options.allowRedirect)
+                            {
+                                throw new InvalidOperationException(string.Format("服务器返回重定向 ({0})，当前配置默认禁止自动重定向。", statusCode));
+                            }
+
+                            redirectCount++;
+                            if (redirectCount > 3)
+                            {
+                                throw new InvalidOperationException("重定向次数过多 (> 3 次)，已安全中止。");
+                            }
+
+                            if (locUri == null)
+                            {
+                                throw new InvalidOperationException("重定向响应缺少 Location 报头。");
+                            }
+
+                            Uri currentUri = new Uri(currentUrl);
+                            Uri resolvedUri = locUri.IsAbsoluteUri ? locUri : new Uri(currentUri, locUri);
+                            string nextUrl = resolvedUri.ToString();
+
+                            // 每一跳均须重新比对白名单及 DNS SSRF 校验！
+                            string hopReason;
+                            if (!ValidateUrlAgainstWhitelist(nextUrl, options.whitelistRules, out hopReason))
+                            {
+                                throw new InvalidOperationException(string.Format("重定向目标 【{0}】 未命中白名单安全规则，已安全阻断。", SanitizeUrl(nextUrl)));
+                            }
+                            ValidateDnsAgainstSsrf(resolvedUri);
+
+                            // 跨来源重定向（Scheme、Host 或 Port 发生变化）必须严格剥离 Authorization 与 Cookie 敏感凭据！
+                            bool isCrossOrigin = !string.Equals(currentUri.Scheme, resolvedUri.Scheme, StringComparison.OrdinalIgnoreCase) ||
+                                                 !string.Equals(currentUri.Host, resolvedUri.Host, StringComparison.OrdinalIgnoreCase) ||
+                                                 (currentUri.Port != resolvedUri.Port);
+
+                            if (isCrossOrigin)
+                            {
+                                client.DefaultRequestHeaders.Clear();
+                            }
+
+                            currentUrl = nextUrl;
+                            continue;
+                        }
+
+                        break;
                     }
-                    catch (AggregateException ae)
+
+                    if (!response.IsSuccessStatusCode)
                     {
-                        Exception baseEx = ae.GetBaseException() ?? ae;
-                        throw new InvalidOperationException(string.Format("HTTP GET 请求失败 [{0}]: {1}", SanitizeUrl(currentUrl), baseEx.Message), baseEx);
+                        throw new HttpRequestException(string.Format("HTTP GET 请求失败: 状态码 {0} ({1})。", (int)response.StatusCode, response.ReasonPhrase));
                     }
-                    catch (Exception ex)
+
+                    // 4. 流式按字节读取并严格限制响应体大小 (10MB)
+                    using (var stream = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
+                    using (var ms = new MemoryStream())
                     {
-                        throw new InvalidOperationException(string.Format("HTTP GET 请求失败 [{0}]: {1}", SanitizeUrl(currentUrl), ex.Message), ex);
+                        byte[] buffer = new byte[8192];
+                        long totalBytes = 0;
+                        int read;
+                        while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            totalBytes += read;
+                            if (totalBytes > MaxHttpBytes)
+                            {
+                                throw new InvalidOperationException(string.Format("HTTP 响应体大小超过系统上限 ({0} MB)。已安全阻断，不静默截断。", MaxHttpBytes / (1024 * 1024)));
+                            }
+                            ms.Write(buffer, 0, read);
+                        }
+                        return Encoding.UTF8.GetString(ms.ToArray());
                     }
-
-                    // 检查重定向 (301, 302, 307, 308)
-                    int statusCode = (int)response.StatusCode;
-                    if (statusCode == 301 || statusCode == 302 || statusCode == 307 || statusCode == 308)
-                    {
-                        if (!options.allowRedirect)
-                        {
-                            throw new InvalidOperationException(string.Format("服务器返回重定向 ({0})，当前配置默认禁止自动重定向。", statusCode));
-                        }
-
-                        redirectCount++;
-                        if (redirectCount > 3)
-                        {
-                            throw new InvalidOperationException("重定向次数过多 (> 3 次)，已安全中止。");
-                        }
-
-                        Uri locUri = response.Headers.Location;
-                        if (locUri == null)
-                        {
-                            throw new InvalidOperationException("重定向响应缺少 Location 报头。");
-                        }
-
-                        Uri currentUri = new Uri(currentUrl);
-                        Uri resolvedUri = locUri.IsAbsoluteUri ? locUri : new Uri(currentUri, locUri);
-                        string nextUrl = resolvedUri.ToString();
-
-                        // 每一跳均须重新比对白名单！
-                        string hopReason;
-                        if (!ValidateUrlAgainstWhitelist(nextUrl, options.whitelistRules, out hopReason))
-                        {
-                            throw new InvalidOperationException(string.Format("重定向目标 【{0}】 未命中白名单安全规则，已安全阻断。", SanitizeUrl(nextUrl)));
-                        }
-
-                        // 跨来源重定向（Scheme、Host 或 Port 发生变化）必须严格剥离 Authorization 与 Cookie 敏感凭据！
-                        // 目标在白名单也不等于默认获得原来源凭据授权！
-                        bool isCrossOrigin = !string.Equals(currentUri.Scheme, resolvedUri.Scheme, StringComparison.OrdinalIgnoreCase) ||
-                                             !string.Equals(currentUri.Host, resolvedUri.Host, StringComparison.OrdinalIgnoreCase) ||
-                                             (currentUri.Port != resolvedUri.Port);
-
-                        if (isCrossOrigin)
-                        {
-                            client.DefaultRequestHeaders.Clear();
-                        }
-
-                        currentUrl = nextUrl;
-                        continue;
-                    }
-
-                    break;
                 }
-
-                if (!response.IsSuccessStatusCode)
+                finally
                 {
-                    throw new HttpRequestException(string.Format("HTTP GET 请求失败: 状态码 {0} ({1})。", (int)response.StatusCode, response.ReasonPhrase));
-                }
-
-                // 4. 流式读取并严格限制响应体大小 (10MB)
-                using (var stream = response.Content.ReadAsStreamAsync().Result)
-                using (var reader = new StreamReader(stream, Encoding.UTF8))
-                {
-                    var sb = new StringBuilder();
-                    char[] buffer = new char[8192];
-                    long totalChars = 0;
-                    long maxChars = MaxHttpBytes; // 约 10M 字符
-
-                    int read;
-                    while ((read = reader.Read(buffer, 0, buffer.Length)) > 0)
+                    if (response != null)
                     {
-                        totalChars += read;
-                        if (totalChars > maxChars)
-                        {
-                            throw new InvalidOperationException(string.Format("HTTP 响应体大小超过系统上限 ({0} MB)。已安全阻断，不静默截断。", MaxHttpBytes / (1024 * 1024)));
-                        }
-                        sb.Append(buffer, 0, read);
+                        try { response.Dispose(); } catch { }
                     }
-
-                    return sb.ToString();
                 }
             }
         }
@@ -1585,6 +1692,11 @@ namespace LeeExcel
                     res.error = string.Format("数据行数 ({0}) 超过上限 ({1})。已安全阻断，不静默截断。", table.TotalRowCount, MaxRowCount);
                     return res;
                 }
+                if (table.Columns != null && table.Columns.Count > MaxColCount)
+                {
+                    res.error = string.Format("数据列数 ({0}) 超过上限 ({1})。已安全阻断，不静默截断。", table.Columns.Count, MaxColCount);
+                    return res;
+                }
 
                 // 3. 字段过滤与对齐 (若指定了 selectedColumns)
                 var finalColIndices = new List<int>();
@@ -1731,10 +1843,20 @@ namespace LeeExcel
                 {
                     for (int cc = 0; cc < sampleCols; cc++)
                     {
-                        string expectedText = NormalizeReadbackText(matrix[rr, cc]);
-                        string actualText = NormalizeReadbackText(readbackMatrix[rowLower + rr, colLower + cc]);
-                        if (!string.Equals(expectedText, actualText, StringComparison.Ordinal))
+                        object expectedObj = matrix[rr, cc];
+                        object actualObj = readbackMatrix[rowLower + rr, colLower + cc];
+                        if (!AreReadbackValuesEquivalent(expectedObj, actualObj))
                         {
+                            string expectedText = NormalizeReadbackText(expectedObj);
+                            string actualText = NormalizeReadbackText(actualObj);
+                            try
+                            {
+                                bool prevAlerts = (bool)excelApp.DisplayAlerts;
+                                excelApp.DisplayAlerts = false;
+                                wsNew.Delete();
+                                excelApp.DisplayAlerts = prevAlerts;
+                            }
+                            catch { }
                             res.ok = false;
                             res.failureStage = "readback_value_mismatch";
                             res.error = string.Format("写入后读回值不一致：行 {0}，列 {1}，预期【{2}】，实际【{3}】。", rr + 1, cc + 1, expectedText, actualText);
@@ -1827,14 +1949,69 @@ namespace LeeExcel
             return true;
         }
 
+        private static bool AreReadbackValuesEquivalent(object expectedObj, object actualObj)
+        {
+            string expectedText = NormalizeReadbackText(expectedObj);
+            string actualText = NormalizeReadbackText(actualObj);
+            if (string.Equals(expectedText, actualText, StringComparison.Ordinal)) return true;
+
+            // 1. 布尔语义等价 ("true"/"false" vs Excel Boolean True/False)
+            bool expBool, actBool;
+            if (bool.TryParse(expectedText, out expBool) && bool.TryParse(actualText, out actBool))
+            {
+                if (expBool == actBool) return true;
+            }
+
+            // 2. 数值语义等价 ("1.50" / "1e5" vs Excel double 1.5 / 100000)
+            double expNum, actNum;
+            if (double.TryParse(expectedText, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out expNum) &&
+                double.TryParse(actualText, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out actNum))
+            {
+                double diff = Math.Abs(expNum - actNum);
+                double tol = Math.Max(1e-9, Math.Max(Math.Abs(expNum), Math.Abs(actNum)) * 1e-12);
+                if (diff <= tol) return true;
+            }
+
+            // 3. 日期字符串 vs Excel OADate 序列号等价 ("2026-01-01" vs 46023)
+            if (actualObj is double)
+            {
+                DateTime expDt;
+                if (DateTime.TryParse(expectedText, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out expDt) ||
+                    DateTime.TryParse(expectedText, out expDt))
+                {
+                    try
+                    {
+                        double oa = expDt.ToOADate();
+                        if (Math.Abs(oa - (double)actualObj) < 1e-4) return true;
+                    }
+                    catch { }
+                }
+            }
+
+            return false;
+        }
+
         private static string GetUniqueSheetName(dynamic targetWb, string baseName)
         {
-            string candidate = baseName;
+            string cleanBase = string.IsNullOrWhiteSpace(baseName) ? "外部导入数据" : baseName.Trim();
+            char[] invalidChars = new char[] { '\\', '/', '?', '*', '[', ']', ':' };
+            foreach (char ch in invalidChars)
+            {
+                cleanBase = cleanBase.Replace(ch.ToString(), "_");
+            }
+            cleanBase = cleanBase.Trim('\'');
+            if (string.IsNullOrEmpty(cleanBase)) cleanBase = "外部导入数据";
+            if (cleanBase.Length > 31) cleanBase = cleanBase.Substring(0, 31);
+
+            string candidate = cleanBase;
             int counter = 1;
 
             while (SheetExists(targetWb, candidate))
             {
-                candidate = string.Format("{0}_{1}", baseName, counter);
+                string suffix = "_" + counter;
+                int maxBase = Math.Max(1, 31 - suffix.Length);
+                string trimmedBase = cleanBase.Length > maxBase ? cleanBase.Substring(0, maxBase) : cleanBase;
+                candidate = trimmedBase + suffix;
                 counter++;
             }
             return candidate;

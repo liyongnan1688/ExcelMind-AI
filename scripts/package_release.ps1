@@ -214,23 +214,23 @@ $checksumLines = @(
     "#"
 )
 
-Get-ChildItem -Path $packRoot -Recurse -File | ForEach-Object {
+Get-ChildItem -LiteralPath $packRoot -Recurse -File | ForEach-Object {
     if ($_.FullName -ne $checksumFile) {
-        $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
+        $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower()
         $relPath = $_.FullName.Substring($packRoot.Length).TrimStart('\').Replace('\', '/')
         $checksumLines += "$hash  $relPath"
     }
 }
-$checksumLines | Set-Content -Path $checksumFile -Encoding UTF8
-Write-Host "      校验清单已生成: $checksumFile" -ForegroundColor Green
+[IO.File]::WriteAllLines($checksumFile, [string[]]$checksumLines, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "      校验清单已生成（UTF-8 无 BOM）: $checksumFile" -ForegroundColor Green
 
 # 6. 生成未压缩的发布候选目录
 $rcTargetDir = Join-Path $releaseDir "ExcelMindAI-$Version"
 Assert-SafeChildPath $rcTargetDir $releaseDir | Out-Null
-if (Test-Path $rcTargetDir) {
-    Remove-Item -Path $rcTargetDir -Recurse -Force
+if (Test-Path -LiteralPath $rcTargetDir) {
+    Remove-Item -LiteralPath $rcTargetDir -Recurse -Force
 }
-Copy-Item -Path $packRoot -Destination $rcTargetDir -Recurse -Force
+Copy-Item -LiteralPath $packRoot -Destination $rcTargetDir -Recurse -Force
 Write-Host "      发布候选目录已同步: $rcTargetDir" -ForegroundColor Green
 
 # 7. 压缩为发布 ZIP 归档包
@@ -239,27 +239,31 @@ $zipPath = Join-Path $releaseDir $zipName
 Assert-SafeChildPath $zipPath $releaseDir | Out-Null
 
 Write-Host "`n[5/6] 正在打包压缩发布文件包: $zipName ..." -ForegroundColor Yellow
-if (Test-Path $zipPath) {
-    Remove-Item -Path $zipPath -Force
+if (Test-Path -LiteralPath $zipPath) {
+    Remove-Item -LiteralPath $zipPath -Force
 }
 
-Compress-Archive -Path "$packRoot\*" -DestinationPath $zipPath -CompressionLevel Optimal
+$packChildren = @(Get-ChildItem -LiteralPath $packRoot | Select-Object -ExpandProperty FullName)
+Compress-Archive -LiteralPath $packChildren -DestinationPath $zipPath -CompressionLevel Optimal
 
 # 8. 清理临时暂存区
-Remove-Item -Path $tmpStageDir -Recurse -Force
+Remove-Item -LiteralPath $tmpStageDir -Recurse -Force
 
-# 9. 校验产物与输出报告
-$zipItem = Get-Item $zipPath
+# 9. 校验产物与输出报告（同时产出标准 .zip.sha256）
+$zipItem = Get-Item -LiteralPath $zipPath
 $zipSizeMB = [math]::Round($zipItem.Length / 1MB, 2)
-$zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+$zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLower()
+$zipShaFile = "$zipPath.sha256"
+[IO.File]::WriteAllText($zipShaFile, "$zipHash  $zipName`n", (New-Object System.Text.UTF8Encoding($false)))
 
 # 10. 同步到项目根目录下直观可见的 release/ 目录 (避免 .artifacts 点目录被系统隐藏)
 $visibleReleaseDir = Join-Path $projectRoot "release"
-if (!(Test-Path $visibleReleaseDir)) {
+if (!(Test-Path -LiteralPath $visibleReleaseDir)) {
     New-Item -ItemType Directory -Path $visibleReleaseDir -Force | Out-Null
 }
 $visibleZipPath = Join-Path $visibleReleaseDir $zipName
-Copy-Item -Path $zipPath -Destination $visibleZipPath -Force
+Copy-Item -LiteralPath $zipPath -Destination $visibleZipPath -Force
+Copy-Item -LiteralPath $zipShaFile -Destination "$visibleZipPath.sha256" -Force
 $visibleTargetDir = Join-Path $visibleReleaseDir "ExcelMindAI-$Version"
 Assert-SafeChildPath $visibleTargetDir $visibleReleaseDir | Out-Null
 if (Test-Path $visibleTargetDir) {

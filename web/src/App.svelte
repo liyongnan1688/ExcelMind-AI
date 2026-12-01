@@ -254,13 +254,21 @@
     if (unbindOpenWorkflow) unbindOpenWorkflow();
   });
 
+  let isRefreshingWorkbook = false;
+
   async function refreshWorkbookInfo() {
-    const res = await bridge.send<WorkbookInfo>('get_workbook_info');
-    if (res.ok && res.data) {
-      if (res.data.activeSheetName && !res.data.activeSheet) {
-        res.data.activeSheet = res.data.activeSheetName;
+    if (isRefreshingWorkbook) return;
+    isRefreshingWorkbook = true;
+    try {
+      const res = await bridge.send<WorkbookInfo>('get_workbook_info');
+      if (res.ok && res.data) {
+        if (res.data.activeSheetName && !res.data.activeSheet) {
+          res.data.activeSheet = res.data.activeSheetName;
+        }
+        workbook = res.data;
       }
-      workbook = res.data;
+    } finally {
+      isRefreshingWorkbook = false;
     }
   }
 
@@ -291,6 +299,9 @@
       }
     }
 
+    // 提前设置处理锁，防止 await showConfirm 期间双击发送或回车重入
+    isProcessing = true;
+
     // 未存盘工作簿前置拦截：操作模式下写入未存盘文件无法安全通过重开回退，提示用户确认
     if (requestMode === 'AUTOMATION' && workbook && (!workbook.isSaved || !workbook.fullName || !workbook.fullName.includes('\\'))) {
       const confirmed = await showConfirm({
@@ -299,11 +310,10 @@
         confirmText: '仍要继续',
       });
       if (!confirmed) {
+        isProcessing = false;
         return false;
       }
     }
-
-    isProcessing = true;
 
     // 唯一模式来源：用户显式入口，严禁根据文本内容猜测意图
     const requestId = 'req_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
@@ -370,43 +380,51 @@
     let effectiveRequestMode = currentRequest.requestMode;
     const requiresContextConfirm = Boolean(currentRequest.requestMode === 'AUTOMATION' && currentRequest.selectionSnapshot && (currentRequest.selectionSnapshot.options?.includeSamples || currentRequest.selectionSnapshot.options?.includeFormulas));
 
-    // Phase 3: 双轨自主分流 (Track A: 原生 COM / MCP 轻量感知与即时审计闭环)
-    if (currentRequest.requestMode === 'AUTOMATION') {
-      const decision = classifyExecutionTrack(
-        text,
-        currentRequest.selectionSnapshot,
-        Boolean(currentRequest.macroReference)
-      );
+    try {
+      // Phase 3: 双轨自主分流 (Track A: 原生 COM / MCP 轻量感知与即时审计闭环，纳入主 try/finally 防止异常锁死 isProcessing)
+      if (currentRequest.requestMode === 'AUTOMATION') {
+        const decision = classifyExecutionTrack(
+          text,
+          currentRequest.selectionSnapshot,
+          Boolean(currentRequest.macroReference)
+        );
 
-      if (decision.track.startsWith('TRACK_A_') && decision.suggestedMcpCall) {
-        assistantMsg.content = `【轨道一：轻量感知与即时审计通道】\n${decision.reason}\n正在通过原生 COM/MCP 快速读取...`;
-        messages = [...messages];
+        if (decision.track.startsWith('TRACK_A_') && decision.suggestedMcpCall) {
+          assistantMsg.content = `【轨道一：轻量感知与即时审计通道】\n${decision.reason}\n正在通过原生 COM/MCP 快速读取...`;
+          messages = [...messages];
 
-        try {
-          const mcpRes = await mcpGateway.executeTool(decision.suggestedMcpCall);
-          if (mcpRes.ok) {
-            const outputText = mcpRes.content.find((c) => c.type === 'text')?.text || '操作成功完成';
-            assistantMsg.content = `【轻量感知即时响应】\n${outputText}`;
-            assistantMsg.rawContent = assistantMsg.content;
-            assistantMsg.isExecuting = false;
-            assistantMsg.execution = null;
-            messages = [...messages];
-            isProcessing = false;
-            return;
+          try {
+            const scopedMcpCall = {
+              ...decision.suggestedMcpCall,
+              arguments: {
+                ...(decision.suggestedMcpCall.arguments || {}),
+                targetWorkbookName: currentRequest.targetWbName,
+                targetWorkbookFullName: currentRequest.targetWbFullName,
+              },
+            };
+            const mcpRes = await mcpGateway.executeTool(scopedMcpCall);
+            if (mcpRes.ok) {
+              const outputText = mcpRes.content.find((c) => c.type === 'text')?.text || '操作成功完成';
+              assistantMsg.content = `【轻量感知即时响应】\n${outputText}`;
+              assistantMsg.rawContent = assistantMsg.content;
+              assistantMsg.isExecuting = false;
+              assistantMsg.execution = null;
+              messages = [...messages];
+              await scrollToBottom();
+              return;
+            }
+          } catch (e: any) {
+            console.warn('[Track A] 轻量执行遇到异常，安全降级至大模型常规通道:', e);
           }
-        } catch (e: any) {
-          console.warn('[Track A] 轻量执行遇到异常，安全降级至大模型常规通道:', e);
-        }
-      } else if (decision.track === 'CHAT') {
-        // 疑问修饰词/技术咨询智能降级：用户虽处在 AUTOMATION 模式，但提问明显属于疑问答疑（如“怎么计算”、“为什么报错”）
-        // 自动降级为 CHAT 模式回答，杜绝误触发整本快照与 VBA 写入
-        if (decision.reason.includes('疑问') || decision.reason.includes('咨询词')) {
-          effectiveRequestMode = 'CHAT';
+        } else if (decision.track === 'CHAT') {
+          // 疑问修饰词/技术咨询智能降级：用户虽处在 AUTOMATION 模式，但提问明显属于疑问答疑（如“怎么计算”、“为什么报错”）
+          // 自动降级为 CHAT 模式回答，杜绝误触发整本快照与 VBA 写入
+          if (decision.reason.includes('疑问') || decision.reason.includes('咨询词')) {
+            effectiveRequestMode = 'CHAT';
+          }
         }
       }
-    }
 
-    try {
       // 提取多轮历史上下文：优先取各轮助手消息的 rawContent（大模型真实原始回复），执行摘要不污染历史
       const chatHistory = buildChatHistory(messages, {
         userMsgId: currentRequest.userMsgId,
@@ -525,6 +543,10 @@
         await scrollToBottom();
 
         const repairPrompt = `此前针对用户指令【${text}】生成的代码在 Excel VBE 静态预编译中未通过，具体诊断信息：【${execRes.data?.error || execRes.error || '存在语法或未定义引用错误'}】。
+初次编译失败的原始 VBA 代码如下：
+\`\`\`vba
+${extracted.code}
+\`\`\`
 请结合上述真实报错原因重新生成完整无误、可执行的纯 VBA 源码：
 1. 主执行过程建议命名为 Sub Main(targetWb As Workbook) 或 Sub Main()；
 2. 确保所有控制结构严格配对闭合（如 For 与 Next、If 与 End If、With 与 End With）；
@@ -731,12 +753,19 @@
         }
       } else {
         assistantMsg.content = `宏执行失败：${execRes.error}`;
-        assistantMsg.execution = {
-          summary: execRes.error || '宏执行失败',
-          error: execRes.error,
-          elapsedMs: 0,
-          vbaCode: script.code,
-        };
+        assistantMsg.execution = execRes.data
+          ? {
+              ...execRes.data,
+              summary: execRes.error || execRes.data.summary || '宏执行失败',
+              error: execRes.error || execRes.data.error,
+              vbaCode: execRes.data.executedVbaCode || script.code,
+            }
+          : {
+              summary: execRes.error || '宏执行失败',
+              error: execRes.error,
+              elapsedMs: 0,
+              vbaCode: script.code,
+            };
       }
       await refreshWorkbookInfo();
       scriptDrawerRef?.refreshScripts();
@@ -854,6 +883,23 @@
               onSaveScriptSuccess={() => scriptDrawerRef?.refreshScripts()}
               on:restored={refreshWorkbookInfo}
               on:expand={scrollToBottom}
+              on:executionUpdated={(e) => {
+                const updated = e.detail?.execution;
+                if (!updated) return;
+                if (!updated.needsConfirm && !updated.error && updated.readback) {
+                  const v = verifyExecutionResult(msg.prompt || '', updated.readback);
+                  updated.verificationStatus = v.status;
+                  updated.verificationNote = v.note;
+                }
+                msg.execution = updated;
+                if (updated.error) {
+                  msg.content = updated.summary || updated.error;
+                } else if (!updated.needsConfirm) {
+                  msg.content = updated.summary || '已确认并完成执行。';
+                }
+                messages = [...messages];
+                refreshWorkbookInfo();
+              }}
               on:referenceMacro={(e) => {
                 activeMacroReference = e.detail;
               }}

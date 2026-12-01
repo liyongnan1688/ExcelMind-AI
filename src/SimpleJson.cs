@@ -65,7 +65,30 @@ namespace LeeExcel
             if (obj == null) return "null";
             if (obj is string) return "\"" + Escape(obj as string) + "\"";
             if (obj is bool) return (bool)obj ? "true" : "false";
-            if (obj is int || obj is long || obj is double || obj is float) return obj.ToString();
+            if (obj is double)
+            {
+                double dv = (double)obj;
+                if (double.IsNaN(dv) || double.IsInfinity(dv)) return "null";
+                return dv.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+            }
+            if (obj is float)
+            {
+                float fv = (float)obj;
+                if (float.IsNaN(fv) || float.IsInfinity(fv)) return "null";
+                return fv.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+            }
+            if (obj is decimal)
+            {
+                return ((decimal)obj).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+            if (obj is int || obj is long || obj is short || obj is byte || obj is sbyte || obj is uint || obj is ulong || obj is ushort)
+            {
+                return Convert.ToString(obj, System.Globalization.CultureInfo.InvariantCulture);
+            }
+            if (obj is Enum)
+            {
+                return "\"" + Escape(obj.ToString()) + "\"";
+            }
 
             var dict = obj as System.Collections.IDictionary;
             if (dict != null)
@@ -103,7 +126,7 @@ namespace LeeExcel
             bool isFirst = true;
             foreach (var p in props)
             {
-                if (!p.CanRead) continue;
+                if (!p.CanRead || p.GetIndexParameters().Length > 0) continue;
                 object val = p.GetValue(obj, null);
                 if (!isFirst) sb.Append(",");
                 isFirst = false;
@@ -249,6 +272,11 @@ namespace LeeExcel
                     int valStart = i;
                     while (i < len && json[i] != ',' && json[i] != '}') i++;
                     val = json.Substring(valStart, i - valStart).Trim();
+                    // JSON 字面量 null 不作为字面字符串 "null" 写入字典，避免业务层误当作非空值
+                    if (string.Equals(val, "null", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
                 }
 
                 dict[key] = val;
@@ -353,20 +381,25 @@ namespace LeeExcel
                     {
                         p.SetValue(item, string.Equals(rawVal, "true", StringComparison.OrdinalIgnoreCase), null);
                     }
-                    else if (p.PropertyType == typeof(int))
+                    else if (p.PropertyType == typeof(int) || p.PropertyType == typeof(int?))
                     {
                         int iv;
-                        if (int.TryParse(rawVal, out iv)) p.SetValue(item, iv, null);
+                        if (int.TryParse(rawVal, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out iv)) p.SetValue(item, iv, null);
                     }
-                    else if (p.PropertyType == typeof(long))
+                    else if (p.PropertyType == typeof(long) || p.PropertyType == typeof(long?))
                     {
                         long lv;
-                        if (long.TryParse(rawVal, out lv)) p.SetValue(item, lv, null);
+                        if (long.TryParse(rawVal, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out lv)) p.SetValue(item, lv, null);
                     }
-                    else if (p.PropertyType == typeof(double))
+                    else if (p.PropertyType == typeof(double) || p.PropertyType == typeof(double?))
                     {
                         double dv;
-                        if (double.TryParse(rawVal, out dv)) p.SetValue(item, dv, null);
+                        if (double.TryParse(rawVal, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out dv)) p.SetValue(item, dv, null);
+                    }
+                    else if (p.PropertyType == typeof(decimal) || p.PropertyType == typeof(decimal?))
+                    {
+                        decimal mv;
+                        if (decimal.TryParse(rawVal, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out mv)) p.SetValue(item, mv, null);
                     }
                     else if (p.PropertyType == typeof(List<string>))
                     {
@@ -446,17 +479,31 @@ namespace LeeExcel
                             char next = json[i + 1];
                             switch (next)
                             {
-                                case '"': sb.Append('"'); break;
-                                case '\\': sb.Append('\\'); break;
-                                case '/': sb.Append('/'); break;
-                                case 'b': sb.Append('\b'); break;
-                                case 'f': sb.Append('\f'); break;
-                                case 'n': sb.Append('\n'); break;
-                                case 'r': sb.Append('\r'); break;
-                                case 't': sb.Append('\t'); break;
-                                default: sb.Append(next); break;
+                                case '"': sb.Append('"'); i += 2; break;
+                                case '\\': sb.Append('\\'); i += 2; break;
+                                case '/': sb.Append('/'); i += 2; break;
+                                case 'b': sb.Append('\b'); i += 2; break;
+                                case 'f': sb.Append('\f'); i += 2; break;
+                                case 'n': sb.Append('\n'); i += 2; break;
+                                case 'r': sb.Append('\r'); i += 2; break;
+                                case 't': sb.Append('\t'); i += 2; break;
+                                case 'u':
+                                    if (i + 5 < len)
+                                    {
+                                        string hex = json.Substring(i + 2, 4);
+                                        int code;
+                                        if (int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out code))
+                                        {
+                                            sb.Append((char)code);
+                                            i += 6;
+                                            break;
+                                        }
+                                    }
+                                    sb.Append('u');
+                                    i += 2;
+                                    break;
+                                default: sb.Append(next); i += 2; break;
                             }
-                            i += 2;
                         }
                         else if (json[i] == '"')
                         {
@@ -469,11 +516,7 @@ namespace LeeExcel
                             i++;
                         }
                     }
-                    string val = sb.ToString().Trim();
-                    if (!string.IsNullOrEmpty(val) && !list.Contains(val))
-                    {
-                        list.Add(val);
-                    }
+                    list.Add(sb.ToString());
                 }
                 else
                 {

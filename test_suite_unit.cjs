@@ -6975,6 +6975,129 @@ console.log('\n=== 24. Modal Overlay Exclusivity & TaskPane Width Suite ===');
   );
 }
 
+// === 25. P0-P2 Code Audit Remediation Regression Suite ===
+console.log('\n=== 25. P0-P2 Code Audit Remediation Regression Suite ===');
+{
+  const bridgeTs = fs.readFileSync(path.join(__dirname, 'web/src/services/bridge.ts'), 'utf8');
+  const llmTs = fs.readFileSync(path.join(__dirname, 'web/src/services/llm.ts'), 'utf8');
+  const execCard = fs.readFileSync(path.join(__dirname, 'web/src/components/ExecutionCard.svelte'), 'utf8');
+  const confirmDialog = fs.readFileSync(path.join(__dirname, 'web/src/components/ConfirmDialog.svelte'), 'utf8');
+  const dataToolModal = fs.readFileSync(path.join(__dirname, 'web/src/components/DataToolModal.svelte'), 'utf8');
+  const workflowModal = fs.readFileSync(path.join(__dirname, 'web/src/components/WorkflowModal.svelte'), 'utf8');
+  const nativeBridgeCs = fs.readFileSync(path.join(__dirname, 'src/NativeBridge.cs'), 'utf8');
+  const dataToolsCs = fs.readFileSync(path.join(__dirname, 'src/DataToolsService.cs'), 'utf8');
+  const workflowCs = fs.readFileSync(path.join(__dirname, 'src/WorkflowManager.cs'), 'utf8');
+  const externalDataCs = fs.readFileSync(path.join(__dirname, 'src/ExternalDataService.cs'), 'utf8');
+  const macroPkgCs = fs.readFileSync(path.join(__dirname, 'src/MacroPackageManager.cs'), 'utf8');
+  const installPs1 = fs.readFileSync(path.join(__dirname, 'scripts/core/install_addin.ps1'), 'utf8');
+
+  // 25.1 rpcId separation prevents payload.requestId override timeout
+  assert(
+    '[P0-C1 桥接路由] bridge.ts 与 NativeBridge.cs 使用独立 rpcId 路由，payload.requestId 不再覆盖回调键',
+    bridgeTs.includes('rpcId') &&
+      bridgeTs.includes('...payload, action, requestId: businessRequestId, rpcId') &&
+      nativeBridgeCs.includes('public string rpcId { get; set; }') &&
+      nativeBridgeCs.includes('resp.rpcId = rpcId;')
+  );
+
+  // 25.2 Zero raw IndexOf("\"params\":") in NativeBridge.cs + ExtractNestedJsonObject
+  assert(
+    '[P0-C2 嵌套JSON解析] NativeBridge.cs 彻底移除裸 IndexOf("\\"params\\":") 切片，改用 ExtractNestedJsonObject',
+    nativeBridgeCs.includes('ExtractNestedJsonObject') &&
+      !nativeBridgeCs.includes('jsonString.IndexOf("\\"params\\":")') &&
+      !nativeBridgeCs.includes('jsonString.IndexOf("\\"workflow\\":")')
+  );
+
+  // 25.3 Untrusted context confirm card + collapsed rollback panel visibility
+  assert(
+    '[P0-C3/C7 确认卡与折叠回滚] ExecutionCard.svelte 对所有 needsConfirm 渲染确认卡且回滚确认面板独立于 isExpanded 之外',
+    execCard.includes('{#if execution?.needsConfirm}') &&
+      !execCard.includes("{#if execution?.needsConfirm && execution?.riskLevel === 'L2'}") &&
+      execCard.indexOf('{#if showRestoreConfirm}') < execCard.indexOf('{#if isExpanded && (execution || displayCode)}')
+  );
+
+  // 25.4 getTargetSheets supports C# array response
+  assert(
+    '[P0-C4 工作表契约] bridge.ts getTargetSheets 兼容 C# 返回的对象数组格式',
+    bridgeTs.includes('Array.isArray(res.data)')
+  );
+
+  // 25.5 OpenAI payload.messages strips internal evidence field
+  assert(
+    '[P0-C5 API脱敏] llm.ts 发送 payload.messages 前白名单投影 role/content，严禁透传 evidence 字段',
+    llmTs.includes('const sanitizedHistory = actualHistory.map')
+  );
+
+  // 25.6 DataToolModal defines fixed overlay CSS + ConfirmDialog no stopPropagation on keydown + WorkflowModal tool change init
+  assert(
+    '[P0-C6/C8/C9 UI阻断修复] DataToolModal 补齐弹窗 fixed 样式、ConfirmDialog 移除 keydown 阻断、WorkflowModal 初始化切换参数',
+    dataToolModal.includes('position: fixed;') &&
+      !confirmDialog.includes('onkeydown={(e) => e.stopPropagation()}') &&
+      workflowModal.includes('function handleToolTypeChange')
+  );
+
+  // 25.7 VbaRiskScanner closes L2 bypasses & L0 write smuggling
+  const { classifyVbaRisk } = realVbaRiskScanner;
+  const rOpenVar = classifyVbaRisk('Sub T()\n  Dim p As String\n  p = "C:\\evil.bat"\n  Open p For Output As #1\nEnd Sub');
+  const rExcel4 = classifyVbaRisk('Sub T()\n  Application.ExecuteExcel4Macro "EXEC(""calc.exe"")"\nEnd Sub');
+  const rCallByName = classifyVbaRisk('Sub T()\n  CallByName Application, "Quit", VbMethod\nEnd Sub');
+  const rLineCont = classifyVbaRisk('Sub T()\n  ActiveSheet _\n    .Delete\nEnd Sub');
+  const rVarSaveAs = classifyVbaRisk('Sub Main(targetWb As Workbook)\n  targetWb.SaveAs "C:\\out.xlsx"\nEnd Sub');
+  const rWithSheetsAdd = classifyVbaRisk('Sub T()\n  With Sheets.Add\n  End With\nEnd Sub');
+  assert(
+    '[P0-C12 风险扫描防绕过] 变量 Open For Output / ExecuteExcel4Macro / CallByName / 续行符 / targetWb.SaveAs 均判定 L2，With Sheets.Add 严禁判定 L0',
+    rOpenVar.riskLevel === 'L2' &&
+      rExcel4.riskLevel === 'L2' &&
+      rCallByName.riskLevel === 'L2' &&
+      rLineCont.riskLevel === 'L2' &&
+      rVarSaveAs.riskLevel === 'L2' &&
+      rWithSheetsAdd.riskLevel !== 'L0'
+  );
+
+  // 25.8 macroSaveEligibility blocks needsConfirm
+  const pendingConfirmRes = realMacroSaveEligibility.checkMacroSaveEligibility(
+    { executedVbaCode: 'Sub T()\nEnd Sub', needsConfirm: true },
+    false,
+    'Sub T()\nEnd Sub'
+  );
+  assert(
+    '[P0 宏保存门禁] 待确认未执行的宏 (needsConfirm=true) 严禁存为常用宏',
+    pendingConfirmRes.isSaveEligible === false
+  );
+
+  // 25.9 checkVbaScopeRisk allows CurrentRegion.Rows(1).Interior & ignores comments
+  const safeCurrentRegion = realLlm.checkVbaScopeRisk("Sub T()\n  ' Avoid Rows(1).Interior\n  ws.Range(\"A1\").CurrentRegion.Rows(1).Interior.Color = RGB(240,240,240)\nEnd Sub");
+  const unsafeWholeRows = realLlm.checkVbaScopeRisk('Sub T()\n  ws.Rows(1).Interior.Color = RGB(240,240,240)\nEnd Sub');
+  assert(
+    '[P2-I17 范围预检] checkVbaScopeRisk 放行 CurrentRegion.Rows(1).Interior 及注释，仍拦截整行 ws.Rows(1).Interior',
+    safeCurrentRegion.hasRisk === false && unsafeWholeRows.hasRisk === true
+  );
+
+  // 25.10 decisionEngine does not parse Sheet1 as EET1 and preserves URL case
+  const decSheet = realDecisionEngine.classifyExecutionTrack('查看Sheet1的公式依赖');
+  const decUrl = realDecisionEngine.classifyExecutionTrack('请抓取 https://Api.Example.COM/V1/Data?Token=AbCdEf 接口数据');
+  assert(
+    '[P2-I22 意图分流] decisionEngine 不再把 Sheet1 误识为 EET1，且完整保留外部 URL 大小写',
+    decSheet.suggestedMcpCall?.arguments?.cellAddress !== 'EET1' &&
+      decUrl.suggestedMcpCall?.arguments?.pathOrUrl === 'https://Api.Example.COM/V1/Data?Token=AbCdEf'
+  );
+
+  // 25.11 Backend P0/P1 structural contracts (restore unlock, dedup fingerprint, consolidation open wb guard, workflow path & range, SSRF, Zip Bomb, install_addin core)
+  assert(
+    '[P0/P1 后端契约] 回滚前缓存名称解锁、Dedup 指纹属性、汇总复用已开工作簿、工作流路径与A6:E区域、DNS防SSRF、流式ZipBomb上限与install保留core全部就位',
+    nativeBridgeCs.includes('wbNameBeforeRestore') &&
+      nativeBridgeCs.includes('IsApprovedOutputDir') &&
+      dataToolsCs.includes('public string dataFingerprint { get; set; }') &&
+      dataToolsCs.includes('FindAlreadyOpenWorkbookByPath') &&
+      workflowCs.includes('IsSafeWorkflowId') &&
+      workflowCs.includes('"A6:E" + (6 + detailRows)') &&
+      externalDataCs.includes('ValidateDnsAgainstSsrf') &&
+      externalDataCs.includes('AreReadbackValuesEquivalent') &&
+      macroPkgCs.includes('actualTotalBytes > MaxTotalUncompressedBytes') &&
+      !installPs1.includes('-Exclude "scripts","core"')
+  );
+}
+
   console.log(`\nUnit Tests Summary: Pass = ${passCount}, Fail = ${failCount}`);
   if (failCount > 0) {
     process.exit(1);

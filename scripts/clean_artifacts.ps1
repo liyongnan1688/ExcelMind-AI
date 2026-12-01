@@ -18,6 +18,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false)]
+    [ValidateRange(0, 36500)]
     [int]$RetentionDays = 14,
 
     [Parameter(Mandatory = $false)]
@@ -34,9 +35,10 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
-$ProjectRoot = (Resolve-Path (Join-Path $ScriptDir "..")).Path
-$ArtifactsRoot = (Join-Path $ProjectRoot ".artifacts")
+$ScriptDir = $PSScriptRoot
+$ProjectRoot = (Resolve-Path -LiteralPath (Join-Path $ScriptDir "..")).Path
+$ArtifactsRoot = [System.IO.Path]::GetFullPath((Join-Path $ProjectRoot ".artifacts"))
+$ArtifactsRootPrefix = $ArtifactsRoot.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
 
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host " Lee-Excel Artifacts Safety Cleaner" -ForegroundColor Cyan
@@ -82,21 +84,33 @@ $skippedNoMeta = [System.Collections.Generic.List[PSCustomObject]]::new()
 $skippedReparse = [System.Collections.Generic.List[PSCustomObject]]::new()
 
 foreach ($rootPath in $targetRoots) {
-    # Security check: ensure rootPath is strictly inside .artifacts
-    if (-not $rootPath.StartsWith($ArtifactsRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+    # Security check: ensure rootPath is strictly inside .artifacts\ (trailing separator prevents prefix bypass like .artifacts_backup)
+    $normalizedRoot = [System.IO.Path]::GetFullPath($rootPath)
+    if (-not $normalizedRoot.StartsWith($ArtifactsRootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
         Write-Error "CRITICAL: Attempted access outside of .artifacts root: $rootPath"
         exit 1
     }
 
-    $subDirs = Get-ChildItem -LiteralPath $rootPath -Directory
+    $rootItem = Get-Item -LiteralPath $normalizedRoot -Force
+    if ($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        Write-Error "CRITICAL: Scope root is a symlink/reparse point: $normalizedRoot"
+        exit 1
+    }
+
+    $subDirs = Get-ChildItem -LiteralPath $normalizedRoot -Directory
     foreach ($dir in $subDirs) {
         $fullPath = $dir.FullName
 
-        # 1. Reject ReparsePoint (Symlink / Junction)
-        if ($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        # 1. Reject ReparsePoint (both top-level and nested symlinks/junctions)
+        $hasReparse = ($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+        if (-not $hasReparse) {
+            $nestedReparse = @(Get-ChildItem -LiteralPath $fullPath -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 })
+            if ($nestedReparse.Count -gt 0) { $hasReparse = $true }
+        }
+        if ($hasReparse) {
             $skippedReparse.Add([PSCustomObject]@{
                 Path   = $fullPath
-                Reason = "Symlink or ReparsePoint rejected for safety"
+                Reason = "Symlink or nested ReparsePoint rejected for safety"
             })
             continue
         }
@@ -124,12 +138,12 @@ foreach ($rootPath in $targetRoots) {
             }
         }
 
-        # 4. Check metadata or known timestamp pattern (e.g. yyyyMMdd_... or run_... or GUID)
-        $hasMeta = (Test-Path (Join-Path $fullPath "meta.json")) -or 
-                   (Test-Path (Join-Path $fullPath "run.json")) -or 
+        # 4. Check metadata or known timestamp/build pattern
+        $hasMeta = (Test-Path -LiteralPath (Join-Path $fullPath "meta.json")) -or 
+                   (Test-Path -LiteralPath (Join-Path $fullPath "run.json")) -or 
                    ($dir.Name -match '^\d{8}_\d{6}') -or 
                    ($dir.Name -match '^[0-9a-fA-F-]{36}$') -or 
-                   ($dir.Name.StartsWith("run_") -or $dir.Name.StartsWith("session_") -or $dir.Name.StartsWith("wb_binding_"))
+                   ($dir.Name.StartsWith("run_") -or $dir.Name.StartsWith("session_") -or $dir.Name.StartsWith("wb_binding_") -or $dir.Name.StartsWith("build_metadata_") -or $dir.Name.StartsWith("pack_stage_"))
 
         if (-not $hasMeta) {
             $skippedNoMeta.Add([PSCustomObject]@{

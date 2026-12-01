@@ -1,4 +1,12 @@
-﻿# ExcelMind AI 卸载与清理脚本
+﻿param(
+    [Parameter(Mandatory = $false)]
+    [string]$RegistryRoot = "HKCU:\Software\Microsoft\Office",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$DryRun
+)
+
+# ExcelMind AI 卸载与清理脚本
 # 适用：Office 2010 / 2013 / 2016 / 2019 / 2021 / Microsoft 365
 
 $ErrorActionPreference = "Continue"
@@ -11,46 +19,73 @@ Write-Host "==========================================================" -Foregro
 Write-Host "           ExcelMind AI 原生插件 - 卸载与清理向导           " -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
+function Get-RegistryValueKindSafe($regPath, $propName) {
+    try {
+        $regKey = Get-Item -LiteralPath $regPath -ErrorAction Stop
+        $kind = $regKey.GetValueKind($propName)
+        switch ($kind) {
+            ([Microsoft.Win32.RegistryValueKind]::ExpandString) { return "ExpandString" }
+            default { return "String" }
+        }
+    } catch {
+        return "String"
+    }
+}
+
+function Get-OpenKeySortIndex($keyName) {
+    if ($keyName -eq "OPEN") { return 0 }
+    if ($keyName -match '^OPEN(\d+)$') { return [int]$Matches[1] }
+    return 999999
+}
+
 $officeVersions = @("16.0", "15.0", "14.0")
 $removedTotal = 0
 
 foreach ($ver in $officeVersions) {
-    $optionsPath = "HKCU:\Software\Microsoft\Office\$ver\Excel\Options"
-    if (Test-Path $optionsPath) {
-        $props = Get-ItemProperty -Path $optionsPath -ErrorAction SilentlyContinue
-        $openKeys = $props.PSObject.Properties | Where-Object { $_.Name -match "^OPEN\d*$" }
+    $optionsPath = Join-Path $RegistryRoot "$ver\Excel\Options"
+    if (Test-Path -LiteralPath $optionsPath) {
+        $props = Get-ItemProperty -LiteralPath $optionsPath -ErrorAction SilentlyContinue
+        $openKeys = @($props.PSObject.Properties | Where-Object { $_.Name -match "^OPEN\d*$" } | Sort-Object { Get-OpenKeySortIndex $_.Name })
         
         $cleanedItems = @()
+        $targetNames = @()
         $foundTarget = $false
 
         foreach ($p in $openKeys) {
             $val = [string]$p.Value
             if ($val -like "*LeeExcel*" -or $val -like "*ExcelMind*") {
-                Remove-ItemProperty -Path $optionsPath -Name $p.Name -ErrorAction SilentlyContinue
-                Write-Host "      已从 Office $ver 移除加载项: $($p.Name) -> $val" -ForegroundColor Yellow
+                $targetNames += $p.Name
                 $removedTotal++
                 $foundTarget = $true
+                if ($DryRun) {
+                    Write-Host "      [DryRun] 将从 Office $ver 移除加载项: $($p.Name) -> $val" -ForegroundColor Yellow
+                } else {
+                    Write-Host "      已从 Office $ver 移除加载项: $($p.Name) -> $val" -ForegroundColor Yellow
+                }
             } else {
                 $cleanedItems += [PSCustomObject]@{
                     OriginalName = $p.Name
                     Value = $val
+                    ValueKind = Get-RegistryValueKindSafe $optionsPath $p.Name
                 }
             }
         }
 
-        # 如果移除了项，对剩余的 OPEN 项进行紧凑重排，避免序号断号
-        if ($foundTarget) {
-            # 先清除所有剩余的旧 OPEN 项
-            foreach ($item in $cleanedItems) {
-                Remove-ItemProperty -Path $optionsPath -Name $item.OriginalName -ErrorAction SilentlyContinue
-            }
-
-            # 重新按顺序紧凑写入
+        # 安全紧凑重排：先按原 ValueKind 覆写目标槽位，最后再仅删除尾部多余旧槽位（防止中断导致其他第三方插件丢失）
+        if ($foundTarget -and (-not $DryRun)) {
+            $newNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
             for ($i = 0; $i -lt $cleanedItems.Count; $i++) {
                 $newName = if ($i -eq 0) { "OPEN" } else { "OPEN$i" }
-                New-ItemProperty -Path $optionsPath -Name $newName -Value $cleanedItems[$i].Value -PropertyType String -Force | Out-Null
+                [void]$newNames.Add($newName)
+                New-ItemProperty -LiteralPath $optionsPath -Name $newName -Value $cleanedItems[$i].Value -PropertyType $cleanedItems[$i].ValueKind -Force | Out-Null
             }
-            Write-Host "      已重构 Office $ver 剩余加载项序列索引。" -ForegroundColor DarkGray
+
+            foreach ($p in $openKeys) {
+                if (-not $newNames.Contains($p.Name)) {
+                    Remove-ItemProperty -LiteralPath $optionsPath -Name $p.Name -ErrorAction SilentlyContinue
+                }
+            }
+            Write-Host "      已安全重构 Office $ver 剩余加载项序列索引（保留原始值类型）。" -ForegroundColor DarkGray
         }
     }
 }

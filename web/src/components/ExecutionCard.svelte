@@ -281,11 +281,13 @@
       } else {
         execution = {
           ...execution,
+          ...(res.data || {}),
           needsConfirm: false,
-          error: res.error || '执行遇到错误',
-          summary: res.message || res.error || '执行遇到错误'
+          error: res.error || res.data?.error || '执行遇到错误',
+          summary: res.message || res.error || res.data?.summary || '执行遇到错误'
         };
       }
+      dispatch('executionUpdated', { messageId, execution });
     } catch (e: any) {
       execution = {
         ...execution,
@@ -293,19 +295,22 @@
         error: e.message || '执行异常',
         summary: '执行异常: ' + (e.message || '')
       };
+      dispatch('executionUpdated', { messageId, execution });
     } finally {
       isExecutingL2 = false;
     }
   }
 
   function handleCancelL2() {
+    if (isExecutingL2) return;
     if (execution) {
       execution = {
         ...execution,
         needsConfirm: false,
         error: '用户已取消操作',
-        summary: '已取消不可逆操作'
+        summary: execution.riskLevel === 'L2' ? '已取消不可逆操作' : '已取消待确认操作'
       };
+      dispatch('executionUpdated', { messageId, execution });
     }
   }
 </script>
@@ -320,18 +325,29 @@
     ? 'card-success'
     : 'card-unconfirmed'}"
 >
-  <!-- L2 不可逆高危操作确认卡 (P5 规范) -->
-  {#if execution?.needsConfirm && execution?.riskLevel === 'L2'}
+  <!-- 高危 L2 / 低信任选区上下文 二次确认卡 (P5 规范) -->
+  {#if execution?.needsConfirm}
+    {@const isUntrustedContextOnly = execution?.riskCode === 'untrusted_context' && execution?.riskLevel !== 'L2'}
     <div class="l2-risk-confirm-card">
       <div class="l2-risk-header">
-        <ShieldAlert size={16} color="var(--office-danger, #C42B1C)" />
-        <span class="l2-risk-title">{execution.riskTargetDetail || '不可逆高危操作确认'}</span>
+        <ShieldAlert size={16} color={isUntrustedContextOnly ? '#B25900' : 'var(--office-danger, #C42B1C)'} />
+        <span class="l2-risk-title">
+          {isUntrustedContextOnly
+            ? '附加表格上下文安全确认'
+            : (execution.riskTargetDetail || '不可逆高危操作确认')}
+        </span>
       </div>
       <div class="l2-risk-body">
-        <p class="l2-risk-desc">该操作包含不可逆或越界指令，执行后无法自动撤销。</p>
+        <p class="l2-risk-desc">
+          {#if isUntrustedContextOnly}
+            当前请求附加了表格样本/公式数据（低信任上下文），为防止单元格内容引发提示注入，请核验代码后确认是否执行。
+          {:else}
+            该操作包含不可逆或越界指令，执行后无法自动撤销。
+          {/if}
+        </p>
       </div>
       <div class="l2-risk-footer">
-        <button class="btn btn-sm btn-subtle" type="button" on:click|stopPropagation={handleCancelL2}>
+        <button class="btn btn-sm btn-subtle" type="button" on:click|stopPropagation={handleCancelL2} disabled={isExecutingL2}>
           取消
         </button>
         <button class="btn btn-sm btn-danger" type="button" on:click|stopPropagation={handleConfirmL2} disabled={isExecutingL2}>
@@ -340,13 +356,17 @@
             <span>正在执行...</span>
           {:else}
             <span>
-              {execution?.riskCode === 'delete_sheet' || execution?.riskCode === 'delete_file'
-                ? '仍要删除'
-                : execution?.riskCode === 'overwrite_file'
-                ? '仍要覆盖'
-                : execution?.riskCode === 'modify_vbproject'
-                ? '仍要修改'
-                : '仍要执行'}
+              {#if isUntrustedContextOnly}
+                确认执行
+              {:else}
+                {execution?.riskCode === 'delete_sheet' || execution?.riskCode === 'delete_file'
+                  ? '仍要删除'
+                  : execution?.riskCode === 'overwrite_file'
+                  ? '仍要覆盖'
+                  : execution?.riskCode === 'modify_vbproject'
+                  ? '仍要修改'
+                  : '仍要执行'}
+              {/if}
             </span>
           {/if}
         </button>
@@ -456,15 +476,47 @@
           </span>
         </div>
       </div>
-      <div class="partial-mod-right">
-        <button
-          class="btn btn-sm btn-rollback"
-          on:click|stopPropagation={() => openRestoreConfirm(execution?.snapshot?.id || '')}
-        >
-          <RotateCcw size={12} />
-          <span>撤销改动</span>
-        </button>
+      {#if execution?.snapshot?.id}
+        <div class="partial-mod-right">
+          <button
+            class="btn btn-sm btn-rollback"
+            type="button"
+            disabled={isRestoring}
+            on:click|stopPropagation={() => openRestoreConfirm(execution?.snapshot?.id || '')}
+          >
+            <RotateCcw size={12} />
+            <span>撤销改动</span>
+          </button>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  <!-- 回滚确认面板与失败提示（独立于折叠状态之外，保证折叠态点击“撤销改动”立即可见） -->
+  {#if showRestoreConfirm}
+    <div class="rollback-confirm-panel">
+      <div class="rcp-header">
+        <ShieldAlert size={14} color="#C42B1C" />
+        <span class="rcp-title">确认回滚整本工作簿？</span>
       </div>
+      <p class="rcp-desc">
+        确定将工作簿恢复到{restoreIsExecutionSnapshot ? '该宏执行前' : '所选历史版本'}的快照吗？
+        <br />
+        <strong>注意</strong>：宏执行后产生的所有新增手工修改、单元格编辑都将被覆盖！
+        <br />
+        <span class="dim-text">（系统会在恢复前为当前状态保留一份紧急安全救援备份）</span>
+      </p>
+      <div class="rcp-actions">
+        <button class="btn btn-sm" type="button" on:click={() => (showRestoreConfirm = false)}>取消</button>
+        <button class="btn btn-sm btn-danger" type="button" on:click={confirmRestore} disabled={isRestoring}>确认恢复整本工作簿</button>
+      </div>
+    </div>
+  {/if}
+
+  {#if restoreErrorMsg}
+    <div class="restore-error-bar">
+      <AlertCircle size={14} color="#C42B1C" />
+      <span>恢复失败: {restoreErrorMsg}</span>
     </div>
   {/if}
 
@@ -730,7 +782,14 @@
               <div>• <strong>输出预算 (max_tokens):</strong> <code>{execution?.apiAudit?.maxTokensStatus || '未发送（采用服务端默认限制）'}</code></div>
               <div>• <strong>思考预算 (budget_tokens):</strong> <code>{execution?.apiAudit?.thinkingBudgetStatus || '未发送'}</code></div>
               <div>• <strong>发送历史条数:</strong> <code>{execution?.apiAudit?.historyCountSent ?? 'N/A'} 条</code>（可用总数: {execution?.apiAudit?.totalHistoryAvailable ?? 'N/A'} 条）</div>
-              <div>• <strong>历史剥离/截断:</strong> <span class="pill pill-green">否（100% 完整保留含 VBA 的对话原文）</span></div>
+              <div>
+                • <strong>历史剥离/截断:</strong>
+                {#if execution?.apiAudit?.isHistoryCompressedOrStripped}
+                  <span class="pill pill-amber">是（已触发智能压缩/窗口截断，保留结构化证据账本）</span>
+                {:else}
+                  <span class="pill pill-green">否（100% 完整保留含 VBA 的对话原文）</span>
+                {/if}
+              </div>
               <div>• <strong>上下文策略:</strong> {execution?.apiAudit?.historyStrategy || '保留完整原文供模型接续调试'}</div>
             </div>
           </div>
@@ -1066,33 +1125,6 @@
           {/if}
         </div>
       </div>
-
-      {#if showRestoreConfirm}
-        <div class="rollback-confirm-panel">
-          <div class="rcp-header">
-            <ShieldAlert size={14} color="#C42B1C" />
-            <span class="rcp-title">确认回滚整本工作簿？</span>
-          </div>
-          <p class="rcp-desc">
-            确定将工作簿恢复到{restoreIsExecutionSnapshot ? '该宏执行前' : '所选历史版本'}的快照吗？
-            <br />
-            <strong>注意</strong>：宏执行后产生的所有新增手工修改、单元格编辑都将被覆盖！
-            <br />
-            <span class="dim-text">（系统会在恢复前为当前状态保留一份紧急安全救援备份）</span>
-          </p>
-          <div class="rcp-actions">
-            <button class="btn btn-sm" on:click={() => (showRestoreConfirm = false)}>取消</button>
-            <button class="btn btn-sm btn-danger" on:click={confirmRestore}>确认恢复整本工作簿</button>
-          </div>
-        </div>
-      {/if}
-
-      {#if restoreErrorMsg}
-        <div class="restore-error-bar">
-          <AlertCircle size={14} color="#C42B1C" />
-          <span>恢复失败: {restoreErrorMsg}</span>
-        </div>
-      {/if}
 
       <!-- 快照保护边界明确声明 -->
       <div class="snapshot-boundary-note">

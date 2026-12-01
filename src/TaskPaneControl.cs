@@ -432,7 +432,7 @@ namespace LeeExcel
                 return;
             }
 
-            string payload = "{\"action\":\"prompt_run_macro\",\"scriptId\":\"" + (scriptId ?? "") + "\"}";
+            string payload = "{\"action\":\"prompt_run_macro\",\"scriptId\":\"" + SimpleJson.Escape(scriptId ?? "") + "\"}";
             if (_webView != null && _webView.CoreWebView2 != null)
             {
                 _webView.CoreWebView2.PostWebMessageAsString(payload);

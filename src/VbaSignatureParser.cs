@@ -102,9 +102,9 @@ namespace LeeExcel
             {
                 string line = rawLines[i];
                 int startIdx = i;
-                // 去掉行尾注释再判断是否有续行符
+                // 去掉行尾注释再判断是否有合法续行符（下划线前须为空白，避免截断以 _ 结尾的标识符）
                 string stripped = StripTrailingComment(line).TrimEnd();
-                while (stripped.EndsWith("_") && i + 1 < rawLines.Length)
+                while (stripped.Length >= 2 && stripped[stripped.Length - 1] == '_' && char.IsWhiteSpace(stripped[stripped.Length - 2]) && i + 1 < rawLines.Length)
                 {
                     stripped = stripped.Substring(0, stripped.Length - 1).TrimEnd();
                     i++;
@@ -138,16 +138,29 @@ namespace LeeExcel
                     string name = m.Groups[3].Value;
                     string paramStr = "";
 
-                    // 使用括号深度计数提取完整参数列表，防止参数内含括号（如 arr() As Long）被非贪婪正则截断
+                    // 使用括号深度计数（且跟踪双引号字符串状态）提取完整参数列表
                     int openParen = line.IndexOf('(', m.Index + m.Length);
                     if (openParen >= 0)
                     {
                         int pDepth = 0;
                         int closeParen = -1;
+                        bool inQuotes = false;
                         for (int pIdx = openParen; pIdx < line.Length; pIdx++)
                         {
-                            if (line[pIdx] == '(') pDepth++;
-                            else if (line[pIdx] == ')')
+                            char ch = line[pIdx];
+                            if (ch == '"')
+                            {
+                                if (inQuotes && pIdx + 1 < line.Length && line[pIdx + 1] == '"')
+                                {
+                                    pIdx++;
+                                    continue;
+                                }
+                                inQuotes = !inQuotes;
+                                continue;
+                            }
+                            if (inQuotes) continue;
+                            if (ch == '(') pDepth++;
+                            else if (ch == ')')
                             {
                                 pDepth--;
                                 if (pDepth == 0)
@@ -178,11 +191,12 @@ namespace LeeExcel
                         entry.isExecutable = false;
                         entry.unsupportedReason = "Function 过程为有返回值的函数，不能作为独立宏直接运行。请将其包装在 Sub 过程中调用。";
                     }
-                    // 2. Private 过程直接标记为不可执行
-                    else if (string.Equals(entry.visibility, "Private", StringComparison.OrdinalIgnoreCase))
+                    // 2. Private / Friend 过程直接标记为不可执行
+                    else if (string.Equals(entry.visibility, "Private", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(entry.visibility, "Friend", StringComparison.OrdinalIgnoreCase))
                     {
                         entry.isExecutable = false;
-                        entry.unsupportedReason = "过程 '" + name + "' 声明为 Private 私有过程，无法从功能区或外部宏入口直接调用。";
+                        entry.unsupportedReason = "过程 '" + name + "' 声明为 " + entry.visibility + " 过程，无法从功能区或外部宏入口直接调用。";
                     }
 
                     // 3. 解析参数列表
@@ -285,9 +299,12 @@ namespace LeeExcel
                     else
                     {
                         paramDef.rawType = typeName;
-                        if (SupportedTypeMap.ContainsKey(typeName))
+                        string lookupType = typeName;
+                        if (lookupType.StartsWith("Excel.", StringComparison.OrdinalIgnoreCase)) lookupType = lookupType.Substring(6);
+                        else if (lookupType.StartsWith("VBA.", StringComparison.OrdinalIgnoreCase)) lookupType = lookupType.Substring(4);
+                        if (SupportedTypeMap.ContainsKey(lookupType))
                         {
-                            string standardType = SupportedTypeMap[typeName];
+                            string standardType = SupportedTypeMap[lookupType];
                             paramDef.type = standardType;
 
                             // 检查是否为 targetWb As Workbook
@@ -329,22 +346,36 @@ namespace LeeExcel
             var list = new List<string>();
             var sb = new StringBuilder();
             int parenDepth = 0;
+            bool inQuotes = false;
 
             for (int i = 0; i < paramStr.Length; i++)
             {
                 char c = paramStr[i];
-                if (c == '(') parenDepth++;
-                else if (c == ')') parenDepth = Math.Max(0, parenDepth - 1);
-
-                if (c == ',' && parenDepth == 0)
+                if (c == '"')
                 {
-                    list.Add(sb.ToString());
-                    sb.Length = 0;
-                }
-                else
-                {
+                    if (inQuotes && i + 1 < paramStr.Length && paramStr[i + 1] == '"')
+                    {
+                        sb.Append("\"\"");
+                        i++;
+                        continue;
+                    }
+                    inQuotes = !inQuotes;
                     sb.Append(c);
+                    continue;
                 }
+                if (!inQuotes)
+                {
+                    if (c == '(') parenDepth++;
+                    else if (c == ')') parenDepth = Math.Max(0, parenDepth - 1);
+
+                    if (c == ',' && parenDepth == 0)
+                    {
+                        list.Add(sb.ToString());
+                        sb.Length = 0;
+                        continue;
+                    }
+                }
+                sb.Append(c);
             }
             if (sb.Length > 0)
             {
@@ -496,15 +527,27 @@ namespace LeeExcel
         {
             if (input == null) return "\"\"";
 
-            // 统一换行符
+            // 统一换行符并安全转义空字符 \0（防止 VBE AddFromString 截断后续源码）
             string normalized = input.Replace("\r\n", "\n").Replace("\r", "\n");
             string[] lines = normalized.Split('\n');
             var parts = new List<string>();
 
             foreach (var line in lines)
             {
-                // 双引号转义为 ""
-                parts.Add("\"" + line.Replace("\"", "\"\"") + "\"");
+                if (line.IndexOf('\0') >= 0)
+                {
+                    string[] nullParts = line.Split('\0');
+                    var subParts = new List<string>();
+                    foreach (var np in nullParts)
+                    {
+                        subParts.Add("\"" + np.Replace("\"", "\"\"") + "\"");
+                    }
+                    parts.Add(string.Join(" & Chr(0) & ", subParts.ToArray()));
+                }
+                else
+                {
+                    parts.Add("\"" + line.Replace("\"", "\"\"") + "\"");
+                }
             }
 
             if (parts.Count == 1) return parts[0];

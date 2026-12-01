@@ -209,8 +209,20 @@ namespace LeeExcel
         {
             var summary = new DiagnosticsEnvironmentSummary();
             summary.webView2Version = DetectWebView2Version();
-            summary.lastFailureStage = LastRecordedFailureStage;
-            summary.lastErrorSummary = LastRecordedErrorSummary;
+            string rawStage;
+            string rawErr;
+            lock (_logLock)
+            {
+                rawStage = LastRecordedFailureStage;
+                rawErr = LastRecordedErrorSummary;
+            }
+            summary.lastFailureStage = rawStage;
+            int dummyOmitted = 0;
+            string userName = "";
+            try { userName = Environment.UserName ?? ""; } catch { }
+            summary.lastErrorSummary = string.IsNullOrEmpty(rawErr)
+                ? rawErr
+                : SanitizeLogLine(rawErr, userName, ref dummyOmitted);
 
             if (app != null)
             {
@@ -274,8 +286,8 @@ namespace LeeExcel
             string[] highRiskPatterns = new string[]
             {
                 @"-----BEGIN\s+[A-Z\s]+PRIVATE\s+KEY-----",
-                @"(?i)(?:password|passwd|pwd)\s*(?::=|=|:)\s*[""'][^""'\r\n]{4,}[""']",
-                @"(?i)(?:secret_key|client_secret)\s*(?::=|=|:)\s*[""'][^""'\r\n]{6,}[""']"
+                @"(?i)(?:password|passwd|pwd)\s*(?::=|=|:)\s*[""']?[^\s""'\r\n;]{4,}[""']?",
+                @"(?i)(?:secret_key|client_secret)\s*(?::=|=|:)\s*[""']?[^\s""'\r\n;]{6,}[""']?"
             };
 
             foreach (var hr in highRiskPatterns)
@@ -289,24 +301,28 @@ namespace LeeExcel
 
             string sanitized = line;
 
-            // 1. 用户名脱敏
+            // 1. 用户名与本机/正斜杠/UNC 路径脱敏
             if (!string.IsNullOrEmpty(userName) && userName.Length > 1)
             {
                 sanitized = Regex.Replace(sanitized, Regex.Escape(userName), "<REDACTED_USER>", RegexOptions.IgnoreCase);
             }
-            sanitized = Regex.Replace(sanitized, @"[A-Za-z]:\\Users\\[^\s\\/""']+", @"C:\Users\<REDACTED_USER>", RegexOptions.IgnoreCase);
+            sanitized = Regex.Replace(sanitized, @"[A-Za-z]:[\\/]Users[\\/][^\s\\/""']+", @"C:\Users\<REDACTED_USER>", RegexOptions.IgnoreCase);
+            sanitized = Regex.Replace(sanitized, @"\\\\[^\s\\""']+\\[^\s\\""']+", @"\\<REDACTED_HOST>\<REDACTED_SHARE>");
 
-            // 2. 大模型 API Key 脱敏 (如 sk-...)
+            // 2. 大模型与云厂商 API Key 脱敏 (sk-..., AIza..., AKIA...)
             sanitized = Regex.Replace(sanitized, @"(?i)sk-[A-Za-z0-9_\-]{20,}", "sk-***");
+            sanitized = Regex.Replace(sanitized, @"AIza[0-9A-Za-z_\-]{20,}", "AIza***");
+            sanitized = Regex.Replace(sanitized, @"\bAKIA[0-9A-Z]{16}\b", "AKIA***");
 
-            // 3. Authorization Bearer 脱敏
-            sanitized = Regex.Replace(sanitized, @"(?i)Bearer\s+[A-Za-z0-9_\-\.]{10,}", "Bearer ***");
+            // 3. Authorization Bearer / Basic 脱敏（兼容 Base64 的 + / =）
+            sanitized = Regex.Replace(sanitized, @"(?i)(Bearer|Basic)\s+[A-Za-z0-9_\-\.\+/=]{8,}", "$1 ***");
 
-            // 4. URL 敏感查询参数脱敏 (?token=... 或 &key=...)
+            // 4. URL UserInfo 与敏感查询参数脱敏
+            sanitized = Regex.Replace(sanitized, @"(?i)(https?://)[^/\s@]+@", "$1***@");
             sanitized = Regex.Replace(sanitized, @"(?i)([?&](?:token|key|secret|password|auth|access_token|api_key)=)[^&\s""'<>]+", "$1***");
 
-            // 5. 工作簿真实文件名脱敏
-            sanitized = Regex.Replace(sanitized, @"(?i)\b([A-Za-z0-9_\-\u4e00-\u9fa5]{3,})\.(xlsx|xlsm|xlsb|xls)\b", "workbook_***.$2");
+            // 5. 工作簿真实文件名脱敏（支持含空格、括号与短名）
+            sanitized = Regex.Replace(sanitized, @"(?i)([^\s\\/:*?""<>|]{1,120})\.(xlsx|xlsm|xlsb|xls)\b", "workbook_***.$2");
 
             return sanitized;
         }

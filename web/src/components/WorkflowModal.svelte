@@ -83,6 +83,46 @@
     };
   }
 
+  function handleToolTypeChange(stepIdx: number) {
+    const step = editModel.steps[stepIdx];
+    if (!step) return;
+    if (step.toolType === 'dedup' && !step.dedupParams) {
+      step.dedupParams = {
+        targetSheet: workbook?.activeSheetName || workbook?.activeSheet || 'Sheet1',
+        rangeAddress: workbook?.usedRangeAddress || 'A1:D20',
+        hasHeader: true,
+        keyColumns: [1],
+        mode: 'export_unique'
+      };
+    } else if (step.toolType === 'reconcile' && !step.reconcileParams) {
+      step.reconcileParams = {
+        leftHasHeader: true,
+        leftKeyCols: [1],
+        rightSheet: 'Sheet2',
+        rightAddress: 'A1:D20',
+        rightHasHeader: true,
+        rightKeyCols: [1]
+      };
+    } else if (step.toolType === 'saved_macro' && !step.macroParams) {
+      step.macroParams = {
+        scriptId: '',
+        entryPoint: 'Main',
+        declaredOutputSheet: ''
+      };
+    } else if (step.toolType === 'chart' && !step.chartParams) {
+      step.chartParams = {
+        categoryColIndex: 1,
+        seriesColIndices: [2],
+        chartType: 'column',
+        title: '图表分析结果',
+        targetCell: 'F2',
+        action: 'create_new',
+        errorHandling: 'reject_on_invalid'
+      };
+    }
+    editModel = { ...editModel };
+  }
+
   onMount(async () => {
     if (isOpen) {
       await loadWorkflows();
@@ -317,7 +357,7 @@
                 <div class="step-card-header">
                   <span class="step-badge">Step 1</span>
                   <input type="text" class="input-step-name" bind:value={editModel.steps[0].stepName} />
-                  <select class="select-tool" bind:value={editModel.steps[0].toolType}>
+                  <select class="select-tool" bind:value={editModel.steps[0].toolType} on:change={() => handleToolTypeChange(0)}>
                     <option value="dedup">按键去重工具 (dedup)</option>
                     <option value="saved_macro">已保存宏 (saved_macro)</option>
                   </select>
@@ -374,19 +414,7 @@
                   <select
                     class="select-tool"
                     bind:value={editModel.steps[1].toolType}
-                    on:change={() => {
-                      if (editModel.steps[1].toolType === 'chart' && !editModel.steps[1].chartParams) {
-                        editModel.steps[1].chartParams = {
-                          categoryColIndex: 1,
-                          seriesColIndices: [2],
-                          chartType: 'column',
-                          title: '图表分析结果',
-                          targetCell: 'F2',
-                          action: 'create_new',
-                          errorHandling: 'reject_on_invalid'
-                        };
-                      }
-                    }}
+                    on:change={() => handleToolTypeChange(1)}
                   >
                     <option value="reconcile">两表主键对账 (reconcile)</option>
                     <option value="saved_macro">已保存宏 (saved_macro)</option>
